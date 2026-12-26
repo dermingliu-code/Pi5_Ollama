@@ -1,0 +1,39 @@
+# ===========================================================================
+# 嚴格白名單制 .gitignore (AiStation Local Pro / Pi5_Ollama)
+# 預設忽略目錄下所有檔案與資料夾，僅逐一放行已審核之專案程式碼與文件
+# ===========================================================================
+*
+
+# --- 核心程式碼 ---
+!ollama_ai.py
+!tts_engine.py
+!fast_apis.py
+!web_tools.py
+!memory_engine.py
+!sherpa_voice.py
+
+# --- 測試與輔助工具 ---
+!tests/
+!tests/test_ollama_ai.py
+!tests/e2e_web_verify.py
+!sync_project_knowledge.sh
+
+# --- 環境與專案文件 ---
+!pyproject.toml
+!uv.lock
+!.python-version
+!.gitignore
+!README.md
+!AGY_GIT_DEPLOY.md
+
+# --- 知識庫範本 (已排除含個人資料之 tg_notes.md 與舊版同步檔) ---
+!knowledge/
+!knowledge/aistation_project_guide.md
+!knowledge/hardware_notes.md
+
+# --- 明確安全排除 (強制阻擋真實環境變數與 Python 編譯暫存檔) ---
+*.env
+.env
+!.env.example
+__pycache__/
+*.pyc
