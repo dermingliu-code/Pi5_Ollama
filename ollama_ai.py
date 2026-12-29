@@ -126,6 +126,14 @@ except ImportError:
     fast_apis = None
     HAS_FAST_APIS = False
 
+# 選配動態向量情緒表情引擎 (emotion_display.py)
+try:
+    import emotion_display
+    HAS_EMOTION_DISPLAY = True
+except ImportError:
+    emotion_display = None
+    HAS_EMOTION_DISPLAY = False
+
 BARGE_IN_ENABLED = os.environ.get("BARGE_IN_ENABLED", "true").lower() in ("1", "true", "yes", "on")
 _tts_abort_event = threading.Event()
 _kws_audio_q = queue.Queue(maxsize=30)
@@ -500,6 +508,7 @@ station_state = {
     "last_user_question": "", "last_morning_brief_date": "",
     "card_title": "", "card_text": "", "card_theme": "AI",
     "card_hold_until": 0.0, "card_hold_total": 4.0,
+    "emotion": None, "emotion_start_ts": 0.0, "emotion_until": 0.0,
 
     "alarms": [], "timers": [], "ringing_type": None,
 
@@ -1280,6 +1289,10 @@ def audio_out_callback(outdata, frames, time_info, status):
 
 
 # ================= 系統動畫與音效 =================
+SLEEPY_TRANSITION_SEC = 2.0
+SLEEPY_TRANSITION_FPS = 12.0
+
+
 def set_screen_power(turn_on: bool):
     if turn_on and not station_state["screen_on"]:
         backlight.value = True
@@ -1287,6 +1300,91 @@ def set_screen_power(turn_on: bool):
     elif not turn_on and station_state["screen_on"]:
         backlight.value = False
         station_state["screen_on"] = False
+
+
+def _is_sleep_wake_triggered(baseline_seen_ts: float) -> bool:
+    """檢查休眠過場期間是否出現新的互動喚醒事件"""
+    return bool(
+        station_state.get("speaking")
+        or station_state.get("ai_busy")
+        or station_state.get("waiting_command")
+        or station_state.get("face_locked")
+        or station_state.get("ringing_type")
+        or (station_state.get("last_seen_ts", 0.0) > baseline_seen_ts)
+    )
+
+
+def enter_screen_sleep(disp=None, duration: float = SLEEPY_TRANSITION_SEC, fps: float = SLEEPY_TRANSITION_FPS) -> bool:
+    """從亮屏準備休眠前播放 SLEEPY 過場動畫（預設 2.0s @ ~12 FPS），再關閉背光。
+
+    若原本已處於休眠狀態直接略過；若播放期間出現互動喚醒，立即中止休眠並恢復亮屏。
+    回傳 True 表示已關閉背光進入休眠，False 表示未休眠或被中止。
+    """
+    if not station_state.get("screen_on", False):
+        return False
+
+    baseline_seen_ts = station_state.get("last_seen_ts", 0.0)
+
+    def _abort_and_restore() -> bool:
+        backlight.value = True
+        station_state["screen_on"] = True
+        if station_state.get("mode") == "SPIDER":
+            station_state["mode"] = "DASHBOARD"
+        Log.sys("💡 休眠過場期間偵測到互動喚醒，已中止休眠並恢復亮屏。")
+        return False
+
+    if not station_state.get("running", True):
+        return False
+    if _is_sleep_wake_triggered(baseline_seen_ts):
+        return _abort_and_restore()
+
+    if HAS_EMOTION_DISPLAY and emotion_display is not None and disp is not None and duration > 0.0:
+        width = disp.width if isinstance(getattr(disp, "width", None), int) else 240
+        height = disp.height if isinstance(getattr(disp, "height", None), int) else 320
+        total_steps = max(1, int(round(duration * max(1.0, fps))))
+        frame_interval = duration / total_steps
+        Log.ai(f"😴 [情緒表情] 閒置超時準備休眠，播放 SLEEPY 過場動畫 ({duration:.1f}s @ ~{fps:.0f} FPS)")
+        start_mono = time.monotonic()
+        try:
+            for step in range(total_steps + 1):
+                if not station_state.get("running", True) or not station_state.get("screen_on", False):
+                    return False
+                if _is_sleep_wake_triggered(baseline_seen_ts):
+                    return _abort_and_restore()
+
+                step_elapsed = (step / total_steps) * duration
+                real_elapsed = max(0.0, time.monotonic() - start_mono)
+                elapsed = 0.0 if step == 0 else min(duration, max(step_elapsed, real_elapsed))
+
+                img = emotion_display.render_emotion_frame(
+                    "SLEEPY", width, height, phase=elapsed
+                )
+                backlight.value = True
+                try:
+                    disp.image(img)
+                except Exception as e:
+                    Log.exc(f"TFT 螢幕 SPI 更新異常: {e}", throttle_key="tft_spi", min_interval=10.0)
+
+                if elapsed >= duration or step >= total_steps:
+                    break
+
+                next_frame_mono = start_mono + (step + 1) * frame_interval
+                sleep_sec = next_frame_mono - time.monotonic()
+                if sleep_sec > 0:
+                    time.sleep(sleep_sec)
+        except Exception as e:
+            Log.exc(f"SLEEPY 休眠過場動畫渲染異常: {e}")
+
+    if not station_state.get("running", True):
+        return False
+    if _is_sleep_wake_triggered(baseline_seen_ts):
+        return _abort_and_restore()
+    if not station_state.get("screen_on", False):
+        return False
+
+    set_screen_power(False)
+    Log.sys("🌙 螢幕已進入休眠模式（ST7789 背光已關閉）。")
+    return True
 
 
 def auto_select_audio_devices():
@@ -2095,27 +2193,61 @@ def _draw_card_icon(draw, theme: str, x: int, y: int, accent):
         draw.ellipse((cx - 3, cy - 3, cx + 3, cy + 3), fill=(255, 255, 255))
 
 
-def speak_async(text, prebuilt_key=None, bypass_lock=False):
+def _calc_emotion_hold_sec(reply_text: str) -> float:
+    """依回覆字數計算動態表情維持秒數（6.5 ~ 14.0 秒）"""
+    return min(14.0, max(6.5, 5.5 + len((reply_text or "").strip()) * 0.14))
+
+
+def _apply_reply_display(reply_text: str, user_text: str = ""):
+    """取得回覆後、準備顯示 INFO_CARD 前判讀情緒：命中則切換至 EMOTION 取代文字卡片"""
+    clean_t = (reply_text or "").strip()
+    skip = (not clean_t) or (clean_t in _CARD_SKIP_PHRASES)
+    emo = None
+    if HAS_EMOTION_DISPLAY and not skip:
+        emo = emotion_display.detect_emotion(user_text or "", clean_t)
+    if emo:
+        now_ts = time.time()
+        emo_hold = _calc_emotion_hold_sec(clean_t)
+        station_state["emotion"] = emo
+        station_state["emotion_start_ts"] = now_ts
+        station_state["emotion_until"] = now_ts + emo_hold
+        station_state["card_hold_until"] = 0.0
+        station_state["mode"] = "EMOTION"
+        Log.ai(f"🎭 [情緒表情] 命中 {emo}（維持 {emo_hold:.1f}s），以動態表情取代 INFO_CARD")
+        return "EMOTION", emo
+
+    station_state["emotion"] = None
+    station_state["emotion_start_ts"] = 0.0
+    station_state["emotion_until"] = 0.0
+    use_card = bool(not skip and len(clean_t) >= 8)
+    if use_card:
+        theme, title = _classify_info_card(clean_t)
+        station_state["card_theme"] = theme
+        station_state["card_title"] = title
+        station_state["card_text"] = clean_t
+        station_state["card_hold_until"] = 0.0
+        station_state["mode"] = "INFO_CARD"
+        return "INFO_CARD", None
+
+    station_state["mode"] = "RADAR"
+    return "RADAR", None
+
+
+def speak_async(text, prebuilt_key=None, bypass_lock=False, user_text=None, preserve_display=False):
     if station_state["speaking"] and not bypass_lock:
         return
 
     def _worker():
         clean_t = (text or "").strip()
-        use_card = bool(clean_t and len(clean_t) >= 8 and clean_t not in _CARD_SKIP_PHRASES)
         try:
             _tts_abort_event.clear()
             station_state["speaking"] = True
             status_led_blue.value = True
             set_screen_power(True)
-            if use_card:
-                theme, title = _classify_info_card(clean_t)
-                station_state["card_theme"] = theme
-                station_state["card_title"] = title
-                station_state["card_text"] = clean_t
-                station_state["card_hold_until"] = 0.0
-                station_state["mode"] = "INFO_CARD"
+            if preserve_display:
+                disp_mode = station_state.get("mode", "DASHBOARD")
             else:
-                station_state["mode"] = "RADAR"
+                disp_mode, _ = _apply_reply_display(clean_t, user_text or "")
             if text:
                 Log.ai(f"🗣️ 播報: 「{text}」")
 
@@ -2141,7 +2273,9 @@ def speak_async(text, prebuilt_key=None, bypass_lock=False):
                 if bundle is not None:
                     _play_bundle_blocking(bundle)
             station_state["fft"].fill(0.0)
-            if use_card:
+            if preserve_display or disp_mode == "EMOTION":
+                pass
+            elif disp_mode == "INFO_CARD":
                 hold_sec = min(7.0, max(3.5, len(clean_t) * 0.06))
                 station_state["card_hold_total"] = hold_sec
                 station_state["card_hold_until"] = time.time() + hold_sec
@@ -2647,6 +2781,7 @@ def ask_local_ollama_stream(user_text: str):
 
     sentence_q = queue.Queue()
     audio_q = queue.Queue(maxsize=4)
+    emo = emotion_display.detect_emotion(user_text, "") if HAS_EMOTION_DISPLAY else None
 
     def _tts_synthesizer():
         try:
@@ -2669,7 +2804,19 @@ def ask_local_ollama_stream(user_text: str):
         station_state["speaking"] = True
         status_led_blue.value = True
         set_screen_power(True)
-        station_state["mode"] = "RADAR"
+        if emo:
+            now_ts = time.time()
+            station_state["emotion"] = emo
+            station_state["emotion_start_ts"] = now_ts
+            station_state["emotion_until"] = now_ts + _calc_emotion_hold_sec("")
+            station_state["card_hold_until"] = 0.0
+            station_state["mode"] = "EMOTION"
+            Log.ai(f"🎭 [情緒表情] 串流命中 {emo}，顯示動態表情")
+        else:
+            station_state["emotion"] = None
+            station_state["emotion_start_ts"] = 0.0
+            station_state["emotion_until"] = 0.0
+            station_state["mode"] = "RADAR"
         try:
             while station_state["running"]:
                 item = audio_q.get()
@@ -2680,7 +2827,8 @@ def ask_local_ollama_stream(user_text: str):
                 _play_bundle_blocking(bundle)
         finally:
             station_state["fft"].fill(0.0)
-            station_state["mode"] = "DASHBOARD"
+            if not emo:
+                station_state["mode"] = "DASHBOARD"
             station_state["speaking"] = False
             try:
                 status_led_blue.value = False
@@ -2754,6 +2902,11 @@ def ask_local_ollama_stream(user_text: str):
 
         full_reply = "".join(spoken_parts).strip()
         if full_reply:
+            if emo:
+                station_state["emotion_until"] = max(
+                    station_state.get("emotion_until", 0.0),
+                    t0 + _calc_emotion_hold_sec(full_reply),
+                )
             station_state["ollama_ok"] = True
             with ollama_history_lock:
                 ollama_history.append({"role": "user", "content": user_text})
@@ -3073,7 +3226,7 @@ def try_execute_voice_control(cmd: str) -> bool:
             if ans and last_q and memory_engine.add_correction(last_q, ans):
                 with smart_cache_lock:
                     smart_answer_cache.clear()
-                speak_async(f"了解，我已經修正了，下次會回答：{ans}。")
+                speak_async(f"了解，我已經修正了，下次會回答：{ans}。", user_text=c)
                 return True
         if any(k in c for k in ("更新知識庫", "重新整理知識庫", "重載知識庫")):
             f_cnt, c_cnt = memory_engine.reindex_knowledge()
@@ -3101,7 +3254,7 @@ def _dispatch_ollama_cmd(cmd: str):
                 reply_text = ask_local_ollama(cmd)
                 while station_state["speaking"] and station_state["running"]:
                     time.sleep(0.05)
-                speak_async(reply_text)
+                speak_async(reply_text, user_text=cmd)
             elif OLLAMA_STREAM_SPEAK:
                 ask_local_ollama_stream(cmd)
             else:
@@ -3120,7 +3273,7 @@ def _dispatch_ollama_cmd(cmd: str):
                 if time.time() - start_t >= 2.5 and reply_text:
                     play_tone(1500, 0.05)
                     time.sleep(0.15)
-                speak_async(reply_text)
+                speak_async(reply_text, user_text=cmd)
         except Exception as e:
             Log.exc(f"_dispatch_ollama_cmd 異常: {e}")
         finally:
@@ -3141,15 +3294,34 @@ def handle_voice_command(recognized_text: str):
     t_low = t.lower()
     station_state["last_seen_ts"] = time.time()
     set_screen_power(True)
+
+    if t == "我剛入座":
+        play_tone(1800, 0.06)
+        if HAS_EMOTION_DISPLAY:
+            now_ts = time.time()
+            station_state["emotion"] = "WELCOME"
+            station_state["emotion_start_ts"] = now_ts
+            station_state["emotion_until"] = now_ts + 4.5
+            station_state["card_hold_until"] = 0.0
+            station_state["mode"] = "EMOTION"
+            Log.ai("🎭 [情緒表情] 人臉辨識喚醒，播放 WELCOME 動態喚醒動畫 (4.5s)")
+            speak_async("歡迎回來，系統已就緒。", preserve_display=True)
+        else:
+            station_state["mode"] = "DASHBOARD"
+            station_state["emotion"] = None
+            station_state["emotion_start_ts"] = 0.0
+            station_state["emotion_until"] = 0.0
+            speak_async("歡迎回來，系統已就緒。")
+        return
+
     station_state["mode"] = "DASHBOARD"
+    station_state["emotion"] = None
+    station_state["emotion_start_ts"] = 0.0
+    station_state["emotion_until"] = 0.0
 
     if t == "簡報系統與環境":
         play_tone(1800, 0.06)
         speak_async(build_system_status_report(for_voice=True))
-        return
-    if t == "我剛入座":
-        play_tone(1800, 0.06)
-        speak_async("歡迎回來，系統已就緒。")
         return
     if t == "一小時休息":
         play_tone(1800, 0.06)
@@ -3361,6 +3533,45 @@ def audio_in_callback(indata, frames, time_info, status):
 def render_tft_screen(disp, fonts, cam_preview=None):
     if not station_state["screen_on"]:
         return
+
+    mode = station_state["mode"]
+    if mode == "EMOTION":
+        if (
+            not station_state["speaking"]
+            and station_state.get("emotion_until", 0.0) > 0.0
+            and time.time() >= station_state["emotion_until"]
+        ):
+            station_state["emotion"] = None
+            station_state["emotion_start_ts"] = 0.0
+            station_state["emotion_until"] = 0.0
+            station_state["mode"] = "DASHBOARD"
+            mode = "DASHBOARD"
+        elif HAS_EMOTION_DISPLAY and station_state.get("emotion"):
+            width = disp.width if isinstance(getattr(disp, "width", None), int) else 240
+            height = disp.height if isinstance(getattr(disp, "height", None), int) else 320
+            emo = station_state["emotion"]
+            now_ts = time.time()
+            phase = (
+                now_ts - station_state.get("emotion_start_ts", now_ts)
+                if emo == "WELCOME"
+                else now_ts
+            )
+            img = emotion_display.render_emotion_frame(
+                emo, width, height, phase=phase
+            )
+            backlight.value = True
+            try:
+                disp.image(img)
+            except Exception as e:
+                Log.exc(f"TFT 螢幕 SPI 更新異常: {e}", throttle_key="tft_spi", min_interval=10.0)
+            return
+        else:
+            station_state["emotion"] = None
+            station_state["emotion_start_ts"] = 0.0
+            station_state["emotion_until"] = 0.0
+            station_state["mode"] = "DASHBOARD"
+            mode = "DASHBOARD"
+
     font_xl, font_md, font_sm = fonts
     img = Image.new("RGB", (240, 320), (8, 12, 22))
     draw = ImageDraw.Draw(img)
@@ -3373,8 +3584,6 @@ def render_tft_screen(disp, fonts, cam_preview=None):
         llm_icon, llm_color = "●", (80, 255, 120)
     short_model = OLLAMA_MODEL.split(":")[0][:8]
     llm_str = f"LLM {llm_icon} {short_model}"
-
-    mode = station_state["mode"]
 
     if mode == "RADAR":
         cx, cy, base_r = 120, 165, 30
@@ -3778,6 +3987,16 @@ if __name__ == "__main__":
             ):
                 station_state["card_hold_until"] = 0.0
                 station_state["mode"] = "DASHBOARD"
+            elif (
+                station_state["mode"] == "EMOTION"
+                and not station_state["speaking"]
+                and station_state.get("emotion_until", 0.0) > 0.0
+                and now >= station_state["emotion_until"]
+            ):
+                station_state["emotion"] = None
+                station_state["emotion_start_ts"] = 0.0
+                station_state["emotion_until"] = 0.0
+                station_state["mode"] = "DASHBOARD"
 
             if station_state.get("waiting_command") and now - station_state.get("command_ts", 0) > 17.5:
                 station_state["waiting_command"] = False
@@ -3801,6 +4020,11 @@ if __name__ == "__main__":
                             speak_async("已取消。")
                         elif station_state["mode"] == "INFO_CARD":
                             station_state["card_hold_until"] = 0.0
+                            station_state["mode"] = "DASHBOARD"
+                        elif station_state["mode"] == "EMOTION":
+                            station_state["emotion"] = None
+                            station_state["emotion_start_ts"] = 0.0
+                            station_state["emotion_until"] = 0.0
                             station_state["mode"] = "DASHBOARD"
                     elif c in ['q', 'Q']:
                         break
@@ -3853,7 +4077,7 @@ if __name__ == "__main__":
             if auth_found:
                 station_state["face_locked"] = True
                 station_state["last_seen_ts"] = station_state["last_auth_face_ts"] = now
-                if station_state["mode"] not in ("RADAR", "INFO_CARD"):
+                if station_state["mode"] not in ("RADAR", "INFO_CARD", "EMOTION"):
                     station_state["mode"] = "DASHBOARD"
                 _today = datetime.now().strftime("%Y-%m-%d")
                 if 6 <= datetime.now().hour < 11 and station_state.get("last_morning_brief_date") != _today and not station_state["speaking"]:
@@ -3881,9 +4105,14 @@ if __name__ == "__main__":
                 station_state["face_locked"] = False
                 station_state["continuous_seen_start"] = 0.0
                 idle_duration = now - station_state["last_seen_ts"]
-                if not station_state["speaking"]:
+                if (
+                    not station_state["speaking"]
+                    and not station_state.get("ai_busy")
+                    and not station_state.get("waiting_command")
+                ):
                     if idle_duration >= SCREEN_OFF_TIMEOUT:
-                        set_screen_power(False)
+                        if station_state["screen_on"]:
+                            enter_screen_sleep(disp)
                     elif idle_duration >= SPIDER_IDLE_TIMEOUT and station_state["screen_on"]:
                         station_state["mode"] = "SPIDER"
                 if station_state["presence"] == "WORKING" and idle_duration >= AWAY_TIMEOUT:

@@ -26,10 +26,11 @@
   - **3B 事實覆寫注入**：將今日日期與最新搜尋結果直接封裝進最後一則 `user` message（`_inject_web_results_into_user_msg`），避免 `qwen2.5:3b` 忽略尾端系統提示而固守過期訓練記憶。
   - **智慧時效快取（Smart TTL Cache）**：股市 2 分鐘、路況 5 分鐘、新聞 15 分鐘、氣象 1 小時、一般知識 24 小時，主機與室內感測器數值採即時不快取且阻斷外搜。
 
-### 3. 本地 KWS 喚醒、語音打斷與 ST7789 動態介面 (`sherpa_voice.py` + `ollama_ai.py`)
+### 3. 本地 KWS 喚醒、語音打斷與 ST7789 動態介面 (`sherpa_voice.py` + `emotion_display.py` + `ollama_ai.py`)
 - **本地秒速喚醒與離線辨識**：以 `sherpa-onnx` Zipformer KWS 常駐偵測「老法師 / 賈維斯」，搭配 **WebRTC VAD（模式 2）** 抗環境雜音與 **SenseVoice int8 / faster-whisper** 離線 STT 備援，並透過 **OpenCC (`s2twp`)** 自動轉為臺灣繁體慣用語。
 - **語音打斷（Barge-in）**：播報長回覆途中可透過喚醒詞即時觸發 `_tts_abort_event` 中斷目前音訊輸出。
-- **ST7789 240×320 多模式動態卡片**：支援 `DASHBOARD`（人臉狀態、內湖氣象/MOENV 空品、即時收音 16 段頻譜）、`INFO_CARD`（自動分類氣象/路況/財經/系統/AI 主題色與向量圖示、自動換行與倒數返回進度條）、`RADAR`（64 射線極座標語音雷達）與 `SPIDER`（待機警戒動畫）。
+- **ST7789 2x 超取樣向量情緒與生命感動畫（7 種情緒表情取代文字卡片、人臉喚醒 WELCOME 動畫、休眠前 2 秒 SLEEPY 打哈欠閉眼動畫）**：透過 `emotion_display.py` 以 2x 超取樣反鋸齒即時繪製霓虹動態表情；命中情緒關鍵詞時自動以 7 種情緒表情（`HAPPY`、`SHY`、`LOVE`、`SORRY`、`ANGRY`、`PROUD`、`SURPRISED`）取代文字卡片，人臉解鎖時播放三階段睜眼微笑 `WELCOME` 喚醒動畫，閒置準備關屏前播放 2 秒 `SLEEPY` 打哈欠閉眼漸暗動畫（期間偵測到互動可即時中止休眠）。
+- **ST7789 240×320 多模式動態卡片**：支援 `DASHBOARD`（人臉狀態、內湖氣象/MOENV 空品、即時收音 16 段頻譜）、`INFO_CARD`（自動分類氣象/路況/財經/系統/AI 主題色與向量圖示、自動換行與倒數返回進度條）、`EMOTION`（2x 超取樣向量情緒與喚醒/休眠動畫）、`RADAR`（64 射線極座標語音雷達）與 `SPIDER`（待機警戒動畫）。
 - **人臉解鎖與晨間主動簡報**：YuNet + SFace 4 幀投票解鎖，於每日 `06:00–11:00` 首次入座時自動語音播報日期、星期、AHT10/AHT20 室內溫濕度（若已接 I2C `0x38`）、內湖天氣與空品狀態，並內建 60 分鐘番茄鐘久坐提醒。
 
 ### 4. 個人長期記憶、Telegram 雙向控制與 `/agy` 安全橋接 (`memory_engine.py` + `ollama_ai.py`)
@@ -70,7 +71,7 @@ flowchart TD
         TTS["tts_engine.py (Edge-TTS zh-TW-HsiaoChenNeural + miniaudio 3ms解碼 + 400ms DAC 緩衝)"]
         FALLBACK_TTS["離線降級: Piper TTS -> espeak-ng"]
         DAC["USB DAC 連續混音引擎 (TTS Ducking + 60/40 音樂串流)"]
-        TFT["ST7789 240x320 TFT (DASHBOARD / INFO_CARD / RADAR / SPIDER)"]
+        TFT["ST7789 240x320 TFT (DASHBOARD / INFO_CARD / EMOTION / RADAR / SPIDER)"]
         HW["GPIO LED (D6/D26/D27) + 被動蜂鳴器 (D13)"]
     end
 
@@ -100,17 +101,18 @@ flowchart TD
 
 ## 檔案結構與模組說明表
 
-下表完整列出本次同步至 GitHub 倉庫的**全部 18 個專案檔案**與其職責（所有金鑰 `.env`、個人隱私筆記、二進位模型、日誌與音訊檔均透過白名單制 `.gitignore` 嚴格排除）：
+下表完整列出本次同步至 GitHub 倉庫的**全部 19 個專案檔案**與其職責（所有金鑰 `.env`、個人隱私筆記、二進位模型、日誌與音訊檔均透過白名單制 `.gitignore` 嚴格排除）：
 
 | 檔案路徑 | 類別 | 職責與功能說明 |
 | :--- | :--- | :--- |
-| `ollama_ai.py` | 核心主程式 | AiStation Local Pro 主控引擎：整合人臉解鎖、WebRTC VAD 收音、本地指令路由、Smart TTL 快取、Ollama 推理與 3B 事實覆寫、ST7789 多模式渲染、60/40 音樂混音、晨間簡報、Telegram 面板與 `/agy` 安全橋接 |
+| `ollama_ai.py` | 核心主程式 | AiStation Local Pro 主控引擎：整合人臉解鎖、WebRTC VAD 收音、本地指令路由、Smart TTL 快取、Ollama 推理與 3B 事實覆寫、ST7789 多模式渲染與情緒/喚醒/休眠過場排程、60/40 音樂混音、晨間簡報、Telegram 面板與 `/agy` 安全橋接 |
+| `emotion_display.py` | 核心模組 | ST7789 2x 超取樣反鋸齒向量情緒與生命感動畫引擎：零延遲情緒關鍵詞偵測與 7 種情緒表情（`HAPPY`/`SHY`/`LOVE`/`SORRY`/`ANGRY`/`PROUD`/`SURPRISED`）取代文字卡片、人臉喚醒 `WELCOME` 三階段動畫，以及休眠前 2 秒 `SLEEPY` 打哈欠閉眼過場動畫 |
 | `tts_engine.py` | 核心模組 | 極速串流 TTS 引擎：常駐 `asyncio` 迴圈驅動 `edge-tts` (`zh-TW-HsiaoChenNeural`)、口語正規化、首句搶先切句、`miniaudio` RAM 解碼與 400ms USB DAC 喚醒靜音填充 |
 | `fast_apis.py` | 核心模組 | 200–300ms 輕量結構化即時 API：Yahoo Finance 台美股報價、Google News 台灣繁中 RSS、Open-Meteo 全球即時氣象與未來 7 天預報 |
 | `web_tools.py` | 核心模組 | 進階聯網與 Ollama Tool Calling 工具組：`yfinance` 雙層股價、中央社 RSS、Jina Reader / BeautifulSoup 網頁正文爬蟲，以及本機 SearXNG 高穩定引擎篩選與 430 字摘要器 |
 | `memory_engine.py` | 核心模組 | SQLite 輕量級個人記憶與 RAG 引擎：管理長期記憶 (`memories`)、語音糾錯覆寫 (`corrections`) 與 `knowledge/` 文件段落切片索引 (`knowledge_chunks`) |
 | `sherpa_voice.py` | 核心模組 | `sherpa-onnx` 本地語音模組：Zipformer 低延遲喚醒詞偵測（KWS「老法師 / 賈維斯」）與 SenseVoice `int8` 離線語音辨識 |
-| `tests/test_ollama_ai.py` | 單元測試 | 20 項全離線 Mock 單元回歸測試：涵蓋音樂/音量/鬧鐘/計時、AGY 控制、MOENV 與備援、WebRTC VAD、Sherpa KWS/SenseVoice、INFO_CARD、Smart TTL Cache、主機遙測與 `memory_engine` RAG |
+| `tests/test_ollama_ai.py` | 單元測試 | 23 項全離線 Mock 單元回歸測試：涵蓋音樂/音量/鬧鐘/計時、AGY 控制、MOENV 與備援、WebRTC VAD、Sherpa KWS/SenseVoice、INFO_CARD、Smart TTL Cache、主機遙測、`memory_engine` RAG，以及情緒表情、`WELCOME` 喚醒與 `SLEEPY` 休眠過場動畫 |
 | `tests/e2e_web_verify.py` | 端對端驗證 | 真實聯網查證 E2E 腳本：Spy 驗證本機 SearXNG 確實觸發，並檢驗 `qwen2.5:3b` 能正確覆寫時事事實（如現任與上一任美國總統） |
 | `sync_project_knowledge.sh` | 輔助腳本 | 自動將專案核心規格與 `README.md` 清洗同步至 `knowledge/` 並重建 SQLite 知識庫索引 |
 | `knowledge/aistation_project_guide.md` | 知識庫範本 | 系統架構、硬體腳位、語音指令與快捷鍵之純文字知識範本（供老法師自我檢索回答，無個資/金鑰） |
@@ -245,7 +247,7 @@ journalctl --user -u aistation.service -f
 
 ## 驗證與測試指令
 
-### 1. 離線單元回歸測試（20 項 `unittest`）
+### 1. 離線單元回歸測試（23 項 `unittest`）
 完全 Mock 硬體腳位（GPIO / SPI / Camera / Audio）與外部網路，可在無硬體鎖定狀態下快速驗證全模組邏輯：
 
 ```bash
@@ -263,7 +265,10 @@ uv run python tests/e2e_web_verify.py
 
 ```bash
 # 語法編譯檢查
-uv run python -m py_compile ollama_ai.py tts_engine.py fast_apis.py web_tools.py memory_engine.py sherpa_voice.py
+uv run python -m py_compile emotion_display.py ollama_ai.py tts_engine.py fast_apis.py web_tools.py memory_engine.py sherpa_voice.py
+
+# 單獨測試 2x 超取樣向量情緒引擎與預覽圖生成
+uv run python emotion_display.py
 
 # 單獨測試串流女聲 TTS 切句與 miniaudio 解碼延遲
 uv run python tts_engine.py

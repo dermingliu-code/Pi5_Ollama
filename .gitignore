@@ -6,6 +6,7 @@
 
 # --- 核心程式碼 ---
 !ollama_ai.py
+!emotion_display.py
 !tts_engine.py
 !fast_apis.py
 !web_tools.py

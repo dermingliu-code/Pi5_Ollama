@@ -131,6 +131,10 @@ class TestOllamaAIV28(unittest.TestCase):
         m.station_state["running"] = True
         m.station_state["screen_on"] = True
         m.station_state["mode"] = "DASHBOARD"
+        m.station_state["emotion"] = None
+        m.station_state["emotion_start_ts"] = 0.0
+        m.station_state["emotion_until"] = 0.0
+        m.station_state["speaking"] = False
         m.station_state["face_locked"] = True
         m.station_state["volume"] = 3.0
         m.station_state["temp"] = "23.5"
@@ -787,6 +791,247 @@ class TestOllamaAIV28(unittest.TestCase):
 
                 me.add_correction("我的測試暗號是什麼", "暗號是老法師一號")
                 self.assertEqual(me.find_correction("請問我的測試暗號是什麼？"), "暗號是老法師一號")
+
+
+    # -------------------- 20. [Emotion] 動態向量情緒表情整合與自動切回 DASHBOARD --------------------
+    def test_emotion_display_integration_and_auto_revert(self):
+        """命中情緒時應以 EMOTION 取代 INFO_CARD 並維持 6.5~14s，渲染動態幀且逾時且非播報時切回 DASHBOARD"""
+        m = self.mod
+        self.assertTrue(m.HAS_EMOTION_DISPLAY)
+        self.assertIn("emotion", m.station_state)
+        self.assertIn("emotion_until", m.station_state)
+
+        # 1. 命中情緒 -> 進入 EMOTION，維持時間在 6.5~14.0 秒之間
+        t_before = time.time()
+        disp_mode, emo = m._apply_reply_display("謝謝劉老師誇獎，我會繼續努力的！", user_text="你好棒喔")
+        self.assertEqual(disp_mode, "EMOTION")
+        self.assertEqual(emo, "HAPPY")
+        self.assertEqual(m.station_state["mode"], "EMOTION")
+        self.assertEqual(m.station_state["emotion"], "HAPPY")
+        hold = m.station_state["emotion_until"] - t_before
+        self.assertGreaterEqual(hold, 6.4)
+        self.assertLessEqual(hold, 14.5)
+
+        # 超長回覆維持時間應上限於 14 秒
+        self.assertAlmostEqual(m._calc_emotion_hold_sec("長" * 200), 14.0, places=2)
+        self.assertAlmostEqual(m._calc_emotion_hold_sec("短"), 6.5, places=2)
+
+        # 2. 無情緒語句 -> 維持原本 INFO_CARD 文字呈現
+        disp_mode2, emo2 = m._apply_reply_display("樹莓派 5 採用四核心處理器，效能大幅提升。", user_text="介紹樹莓派 5")
+        self.assertEqual(disp_mode2, "INFO_CARD")
+        self.assertIsNone(emo2)
+        self.assertEqual(m.station_state["mode"], "INFO_CARD")
+        self.assertIsNone(m.station_state["emotion"])
+
+        # 3. ST7789 渲染：mode == 'EMOTION' 呼叫 render_emotion_frame(emo, width, height, phase=...)
+        fake_disp = mock.MagicMock()
+        fake_disp.width = 240
+        fake_disp.height = 320
+        fake_frame = object()
+        fake_fonts = (mock.MagicMock(), mock.MagicMock(), mock.MagicMock())
+
+        m.station_state["mode"] = "EMOTION"
+        m.station_state["emotion"] = "LOVE"
+        m.station_state["emotion_until"] = time.time() + 10.0
+        m.station_state["speaking"] = False
+        with mock.patch.object(m.emotion_display, "render_emotion_frame", return_value=fake_frame) as mock_render:
+            m.render_tft_screen(fake_disp, fake_fonts)
+        mock_render.assert_called_once()
+        args, kwargs = mock_render.call_args
+        self.assertEqual(args[:3], ("LOVE", 240, 320))
+        self.assertIn("phase", kwargs)
+        fake_disp.image.assert_called_once_with(fake_frame)
+
+        # 4. 超過 emotion_until 但仍在 speaking 狀態 -> 維持 EMOTION 不提早切回
+        fake_disp.image.reset_mock()
+        m.station_state["emotion_until"] = time.time() - 1.0
+        m.station_state["speaking"] = True
+        with mock.patch.object(m.emotion_display, "render_emotion_frame", return_value=fake_frame) as mock_render:
+            m.render_tft_screen(fake_disp, fake_fonts)
+        mock_render.assert_called_once()
+        self.assertEqual(m.station_state["mode"], "EMOTION")
+
+        # 5. 超過 emotion_until 且不在 speaking 狀態 -> 自動切回 DASHBOARD
+        fake_disp.image.reset_mock()
+        m.station_state["speaking"] = False
+        with mock.patch.object(m.emotion_display, "render_emotion_frame") as mock_render, \
+             mock.patch.object(m, "Image", mock.MagicMock()), \
+             mock.patch.object(m, "ImageDraw", mock.MagicMock()):
+            m.render_tft_screen(fake_disp, fake_fonts)
+        mock_render.assert_not_called()
+        fake_disp.image.assert_called_once()
+        self.assertEqual(m.station_state["mode"], "DASHBOARD")
+        self.assertIsNone(m.station_state["emotion"])
+        self.assertEqual(m.station_state["emotion_until"], 0.0)
+
+    # -------------------- 21. [Emotion] 休眠喚醒 WELCOME 三階段動態動畫 --------------------
+    def test_welcome_wake_animation_flow_and_auto_revert(self):
+        """人臉辨識入座喚醒時應切入 WELCOME EMOTION (4.5s)、維持語音播報、從第 0 秒渲染並播完切回 DASHBOARD"""
+        m = self.mod
+        self.assertIn("emotion_start_ts", m.station_state)
+
+        t_before = time.time()
+        m.handle_voice_command("我剛入座")
+        t_after = time.time()
+
+        self.assertEqual(m.station_state["mode"], "EMOTION")
+        self.assertEqual(m.station_state["emotion"], "WELCOME")
+        self.assertGreaterEqual(m.station_state["emotion_start_ts"], t_before)
+        self.assertLessEqual(m.station_state["emotion_start_ts"], t_after)
+        self.assertAlmostEqual(
+            m.station_state["emotion_until"] - m.station_state["emotion_start_ts"],
+            4.5,
+            places=2,
+        )
+        self.assertEqual(self.spoken[-1], "歡迎回來，系統已就緒。")
+
+        # 驗證 speak_async(preserve_display=True) 實際執行時不會覆寫 WELCOME 畫面為 INFO_CARD 或 DASHBOARD
+        self._speak_patcher.stop()
+        try:
+            sync_thread = lambda target, **kw: mock.MagicMock(start=target)
+            with mock.patch.object(m.threading, "Thread", side_effect=sync_thread), \
+                 mock.patch.object(m, "HAS_TTS_ENGINE", False), \
+                 mock.patch.object(m, "synthesize_tts_to_memory", return_value=None), \
+                 mock.patch.object(m.time, "sleep"):
+                m.speak_async("歡迎回來，系統已就緒。", preserve_display=True)
+            self.assertEqual(m.station_state["mode"], "EMOTION")
+            self.assertEqual(m.station_state["emotion"], "WELCOME")
+            self.assertFalse(m.station_state["speaking"])
+        finally:
+            self._speak_patcher.start()
+
+        # ST7789 渲染 WELCOME 時應傳入 phase = time.time() - emotion_start_ts（從第 0 秒開始）
+        fake_disp = mock.MagicMock()
+        fake_disp.width = 240
+        fake_disp.height = 320
+        fake_frame = object()
+        fake_fonts = (mock.MagicMock(), mock.MagicMock(), mock.MagicMock())
+
+        start_ts = time.time() - 0.35
+        m.station_state["emotion_start_ts"] = start_ts
+        m.station_state["emotion_until"] = start_ts + 4.5
+        m.station_state["speaking"] = False
+        with mock.patch.object(m.emotion_display, "render_emotion_frame", return_value=fake_frame) as mock_render:
+            m.render_tft_screen(fake_disp, fake_fonts)
+        mock_render.assert_called_once()
+        args, kwargs = mock_render.call_args
+        self.assertEqual(args[:3], ("WELCOME", 240, 320))
+        self.assertIn("phase", kwargs)
+        self.assertGreaterEqual(kwargs["phase"], 0.3)
+        self.assertLess(kwargs["phase"], 1.5)
+        fake_disp.image.assert_called_once_with(fake_frame)
+
+        # 播放滿 4.5 秒且非播報中 -> 自動切回 DASHBOARD
+        fake_disp.image.reset_mock()
+        m.station_state["emotion_until"] = time.time() - 0.1
+        with mock.patch.object(m.emotion_display, "render_emotion_frame") as mock_render, \
+             mock.patch.object(m, "Image", mock.MagicMock()), \
+             mock.patch.object(m, "ImageDraw", mock.MagicMock()):
+            m.render_tft_screen(fake_disp, fake_fonts)
+        mock_render.assert_not_called()
+        fake_disp.image.assert_called_once()
+        self.assertEqual(m.station_state["mode"], "DASHBOARD")
+        self.assertIsNone(m.station_state["emotion"])
+        self.assertEqual(m.station_state["emotion_start_ts"], 0.0)
+        self.assertEqual(m.station_state["emotion_until"], 0.0)
+
+    # -------------------- 22. [Emotion] 休眠前 2 秒 SLEEPY 過場動畫、單次觸發與中斷喚醒 --------------------
+    def test_sleepy_pre_sleep_animation_interrupt_and_once_guard(self):
+        """進入螢幕休眠前應以 ~12 FPS 播放 2.0s SLEEPY 過場再關背光；已休眠不重播；互動喚醒立即中止並維持亮屏"""
+        m = self.mod
+
+        class _FakeBacklight:
+            def __init__(self, initial=True):
+                self.value = initial
+
+        fake_bl = _FakeBacklight(initial=True)
+        fake_disp = mock.MagicMock()
+        fake_disp.width = 240
+        fake_disp.height = 320
+
+        # 1. 從亮屏轉入休眠：完整播放 0.0 -> 2.0 秒 SLEEPY (~12 FPS)，結束後關閉背光
+        m.station_state["screen_on"] = True
+        m.station_state["mode"] = "SPIDER"
+        m.station_state["face_locked"] = False
+        m.station_state["speaking"] = False
+        m.station_state["ai_busy"] = False
+        m.station_state["waiting_command"] = False
+        m.station_state["ringing_type"] = None
+        m.station_state["last_seen_ts"] = time.time() - 500.0
+
+        rendered_phases = []
+
+        def _fake_render(emo, width, height, phase=None):
+            self.assertEqual((emo, width, height), ("SLEEPY", 240, 320))
+            self.assertTrue(fake_bl.value)
+            rendered_phases.append(phase)
+            return f"frame-{len(rendered_phases)}"
+
+        with mock.patch.object(m, "backlight", fake_bl), \
+             mock.patch.object(m.emotion_display, "render_emotion_frame", side_effect=_fake_render) as mock_render, \
+             mock.patch.object(m.time, "sleep"):
+            slept = m.enter_screen_sleep(fake_disp)
+
+        self.assertTrue(slept)
+        self.assertFalse(m.station_state["screen_on"])
+        self.assertFalse(fake_bl.value)
+        self.assertGreaterEqual(len(rendered_phases), 20)
+        self.assertAlmostEqual(rendered_phases[0], 0.0, places=3)
+        self.assertAlmostEqual(rendered_phases[-1], 2.0, places=3)
+        self.assertEqual(rendered_phases, sorted(rendered_phases))
+        self.assertEqual(fake_disp.image.call_count, len(rendered_phases))
+
+        # 2. 已休眠狀態下再次呼叫：不得重複播放 SLEEPY 動畫
+        fake_disp.image.reset_mock()
+        with mock.patch.object(m, "backlight", fake_bl), \
+             mock.patch.object(m.emotion_display, "render_emotion_frame") as mock_render, \
+             mock.patch.object(m.time, "sleep"):
+            slept_again = m.enter_screen_sleep(fake_disp)
+
+        self.assertFalse(slept_again)
+        mock_render.assert_not_called()
+        fake_disp.image.assert_not_called()
+        self.assertFalse(m.station_state["screen_on"])
+        self.assertFalse(fake_bl.value)
+
+        # 3. 播放中途出現各類互動喚醒 -> 立即中止休眠流程並保持亮屏
+        wake_triggers = [
+            ("speaking", lambda: m.station_state.__setitem__("speaking", True)),
+            ("ai_busy", lambda: m.station_state.__setitem__("ai_busy", True)),
+            ("waiting_command", lambda: m.station_state.__setitem__("waiting_command", True)),
+            ("last_seen_ts", lambda: m.station_state.__setitem__("last_seen_ts", time.time())),
+        ]
+        for label, trigger_fn in wake_triggers:
+            with self.subTest(trigger=label):
+                fake_bl = _FakeBacklight(initial=True)
+                fake_disp.image.reset_mock()
+                m.station_state["screen_on"] = True
+                m.station_state["mode"] = "SPIDER"
+                m.station_state["face_locked"] = False
+                m.station_state["speaking"] = False
+                m.station_state["ai_busy"] = False
+                m.station_state["waiting_command"] = False
+                m.station_state["ringing_type"] = None
+                m.station_state["last_seen_ts"] = time.time() - 500.0
+
+                call_cnt = {"n": 0}
+
+                def _interrupt_render(emo, width, height, phase=None):
+                    call_cnt["n"] += 1
+                    if call_cnt["n"] == 4:
+                        trigger_fn()
+                    return object()
+
+                with mock.patch.object(m, "backlight", fake_bl), \
+                     mock.patch.object(m.emotion_display, "render_emotion_frame", side_effect=_interrupt_render), \
+                     mock.patch.object(m.time, "sleep"):
+                    slept_res = m.enter_screen_sleep(fake_disp)
+
+                self.assertFalse(slept_res)
+                self.assertEqual(call_cnt["n"], 4)
+                self.assertTrue(m.station_state["screen_on"])
+                self.assertTrue(fake_bl.value)
+                self.assertEqual(m.station_state["mode"], "DASHBOARD")
 
 
 if __name__ == "__main__":
