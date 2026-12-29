@@ -4,16 +4,34 @@
 # Author: Dr. Liu
 # 用途: AiStation Local Pro (Pi5_Ollama) 安全稽核、單元測試與一鍵推送腳本
 # 用法:
-#   ./push_github.sh                      # 互動式輸入 commit 訊息
-#   ./push_github.sh "fix: 修正某某功能"   # 直接帶入 commit 訊息
+#   ./push_github.sh                             # 互動式輸入 commit 訊息
+#   ./push_github.sh "fix: 修正某某功能"          # 直接帶入 commit 訊息
+#   ./push_github.sh --e2e                       # 加跑真實 E2E 聯網測試 (互動式訊息)
+#   ./push_github.sh --e2e "feat: 優化聯網檢索"   # 加跑真實 E2E 並直接推送
 # ===========================================================================
 
 set -euo pipefail
 
 cd "$(dirname "$0")"
 
+# 解析參數（支援 --e2e 放在任意位置）
+RUN_E2E=false
+COMMIT_MSG=""
+for arg in "$@"; do
+  if [ "$arg" = "--e2e" ]; then
+    RUN_E2E=true
+  elif [ -z "$COMMIT_MSG" ]; then
+    COMMIT_MSG="$arg"
+  fi
+done
+
 echo "=========================================="
 echo " 🚀 Pi5_Ollama 安全稽核與一鍵推送流程"
+if [ "$RUN_E2E" = true ]; then
+  echo " 模式: 完整驗證 (Unit Test + E2E 聯網查證)"
+else
+  echo " 模式: 快速驗證 (Unit Test)"
+fi
 echo "=========================================="
 
 # 1. 檢查是否有變更（受 .gitignore 白名單保護）
@@ -72,13 +90,25 @@ if ! uv run python -m unittest tests/test_ollama_ai.py; then
 fi
 echo "✅ 全部單元測試通過！"
 
-# 5. 顯示本次待上傳清單並輸入 Commit 訊息
+# 5. 選配：執行真實 E2E 聯網查證測試
+if [ "$RUN_E2E" = true ]; then
+  echo ""
+  echo "🌐 [2.5/3] 執行真實端對端聯網查證 (tests/e2e_web_verify.py)..."
+  if ! uv run python tests/e2e_web_verify.py; then
+    echo "❌ E2E 聯網查證未通過！已中止推送。"
+    git reset --quiet
+    echo "🛡️ 已自動取消暫存 (git reset)，請排查後再試。"
+    exit 1
+  fi
+  echo "✅ E2E 聯網查證全部通過！"
+fi
+
+# 6. 顯示本次待上傳清單並輸入 Commit 訊息
 echo ""
 echo "📋 [3/3] 本次待提交檔案摘要："
 git diff --cached --stat
 
 echo ""
-COMMIT_MSG="${1:-}"
 if [ -z "$COMMIT_MSG" ]; then
   read -r -p "✏️ 請輸入 Commit 訊息 (直接按 Enter 取消推送): " COMMIT_MSG
 fi
@@ -89,7 +119,7 @@ if [ -z "${COMMIT_MSG// /}" ]; then
   exit 0
 fi
 
-# 6. 提交並推送至 GitHub
+# 7. 提交並推送至 GitHub
 git commit -m "$COMMIT_MSG"
 echo ""
 echo "☁️ 正在推送至 origin main..."
