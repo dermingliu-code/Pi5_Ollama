@@ -38,3 +38,4 @@
 !.env.example
 __pycache__/
 *.pyc
+!push_github.sh
