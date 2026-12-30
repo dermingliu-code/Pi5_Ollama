@@ -66,10 +66,17 @@ def _install_fake_hardware_modules():
         InputStream=_DummyObj,
         OutputStream=_DummyObj,
     )
-    _make_mod("PIL", Image=_DummyObj, ImageDraw=_DummyObj, ImageFont=_DummyObj)
-    _make_mod("PIL.Image", new=lambda *a, **kw: _DummyObj(), fromarray=lambda *a, **kw: _DummyObj())
-    _make_mod("PIL.ImageDraw", Draw=lambda *a, **kw: _DummyObj())
-    _make_mod("PIL.ImageFont", truetype=lambda *a, **kw: _DummyObj(), load_default=lambda: _DummyObj())
+    try:
+        import PIL.Image  # noqa: F401
+        import PIL.ImageDraw  # noqa: F401
+        import PIL.ImageFont  # noqa: F401
+        import PIL.ImageOps  # noqa: F401
+    except ImportError:
+        _make_mod("PIL", Image=_DummyObj, ImageDraw=_DummyObj, ImageFont=_DummyObj, ImageOps=_DummyObj)
+        _make_mod("PIL.Image", new=lambda *a, **kw: _DummyObj(), fromarray=lambda *a, **kw: _DummyObj())
+        _make_mod("PIL.ImageDraw", Draw=lambda *a, **kw: _DummyObj())
+        _make_mod("PIL.ImageFont", truetype=lambda *a, **kw: _DummyObj(), load_default=lambda: _DummyObj())
+        _make_mod("PIL.ImageOps", contain=lambda *a, **kw: _DummyObj())
     _make_mod("adafruit_rgb_display", st7789=_DummyObj)
     _make_mod("adafruit_rgb_display.st7789", ST7789=_DummyObj)
     _make_mod("picamera2", Picamera2=_DummyObj)
@@ -134,6 +141,9 @@ class TestOllamaAIV28(unittest.TestCase):
         m.station_state["emotion"] = None
         m.station_state["emotion_start_ts"] = 0.0
         m.station_state["emotion_until"] = 0.0
+        m.station_state["image_frame"] = None
+        m.station_state["image_until"] = 0.0
+        m.station_state["image_caption"] = ""
         m.station_state["speaking"] = False
         m.station_state["face_locked"] = True
         m.station_state["volume"] = 3.0
@@ -1452,6 +1462,113 @@ class TestOllamaAIV28(unittest.TestCase):
                 self.assertEqual(m.station_state["pending_delete_music_path"], "")
                 self.assertEqual(m.station_state["pending_delete_music_until"], 0.0)
                 self.assertTrue(song_a.exists())
+
+    # -------------------- 25. [ImageViewer] 找圖語意解析、本地暫存圖讀取渲染與 IMAGE_VIEW 生命週期 --------------------
+    def test_image_viewer_extract_request_parsing(self):
+        """image_viewer.extract_image_request：正確區分 auto / local / web 來源並抽取純關鍵字"""
+        m = self.mod
+        self.assertTrue(m.HAS_IMAGE_VIEWER)
+        self.assertIsNotNone(m.image_viewer)
+
+        cases = [
+            ("幫我找柴犬的圖片", ("auto", "柴犬")),
+            ("水豚長什麼樣子？", ("auto", "水豚")),
+            ("本地顯示貓咪照片", ("local", "貓咪")),
+            ("上網搜尋玉山照片", ("web", "玉山")),
+            ("網路找台北101圖片", ("web", "台北101")),
+            ("今天台北天氣如何", ("", "")),
+            ("拍張照", ("", "")),
+            ("", ("", "")),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(m.image_viewer.extract_image_request(text), expected)
+
+    def test_image_viewer_local_temp_image_dispatch_and_tft_render(self):
+        """語音／文字找圖：讀取本地暫存圖渲染至 ST7789、進入 IMAGE_VIEW 18s，逾時且非播報時自動清除切回 DASHBOARD"""
+        from PIL import Image as RealPILImage
+
+        m = self.mod
+        self.assertTrue(m.HAS_IMAGE_VIEWER)
+        self.assertIn("image_frame", m.station_state)
+        self.assertIn("image_until", m.station_state)
+        self.assertIn("image_caption", m.station_state)
+
+        fake_disp = mock.MagicMock()
+        fake_disp.width = 240
+        fake_disp.height = 320
+        fake_fonts = (mock.MagicMock(), mock.MagicMock(), mock.MagicMock())
+
+        with tempfile.TemporaryDirectory() as tmp_img_dir:
+            sample_path = Path(tmp_img_dir) / "shiba_local.png"
+            RealPILImage.new("RGB", (320, 180), (210, 120, 40)).save(sample_path)
+
+            with mock.patch.object(m, "disp", fake_disp), \
+                 mock.patch.object(m.image_viewer, "_LOCAL_IMAGE_DIRS", [Path(tmp_img_dir)]), \
+                 mock.patch.object(m.image_viewer, "fetch_web_image", side_effect=AssertionError("不得觸發真實網路搜尋")), \
+                 mock.patch.object(m, "_dispatch_ollama_cmd") as mock_ollama:
+                # 1. 語音指令命中找圖需求 -> 不進入一般 Ollama 聊天，直接讀取本地圖並切換 IMAGE_VIEW
+                t_before = time.time()
+                m.handle_voice_command("老法師 本地顯示shiba_local照片")
+                t_after = time.time()
+
+                mock_ollama.assert_not_called()
+                self.assertEqual(m.station_state["mode"], "IMAGE_VIEW")
+                self.assertIsNotNone(m.station_state["image_frame"])
+                self.assertEqual(m.station_state["image_frame"].size, (240, 320))
+                self.assertEqual(m.station_state["image_frame"].mode, "RGB")
+                self.assertGreaterEqual(m.station_state["image_until"], t_before + 17.8)
+                self.assertLessEqual(m.station_state["image_until"], t_after + 18.2)
+                self.assertIn("shiba_local", m.station_state["image_caption"])
+                self.assertIn("已從", self.spoken[-1])
+                self.assertIn("顯示", self.spoken[-1])
+
+                # 2. ST7789 渲染：mode == 'IMAGE_VIEW' 直接呼叫 disp.image(image_frame) 並 sleep(0.25)
+                frame_ref = m.station_state["image_frame"]
+                m.station_state["speaking"] = False
+                with mock.patch.object(m.time, "sleep") as mock_sleep:
+                    m.render_tft_screen(fake_disp, fake_fonts)
+                fake_disp.image.assert_called_once_with(frame_ref)
+                mock_sleep.assert_called_once_with(0.25)
+                self.assertEqual(m.station_state["mode"], "IMAGE_VIEW")
+
+                # 3. 超過 image_until 但仍在 speaking 狀態 -> 維持 IMAGE_VIEW 不提早清除
+                fake_disp.image.reset_mock()
+                m.station_state["image_until"] = time.time() - 1.0
+                m.station_state["speaking"] = True
+                with mock.patch.object(m.time, "sleep") as mock_sleep:
+                    m.render_tft_screen(fake_disp, fake_fonts)
+                fake_disp.image.assert_called_once_with(frame_ref)
+                mock_sleep.assert_called_once_with(0.25)
+                self.assertEqual(m.station_state["mode"], "IMAGE_VIEW")
+                self.assertIs(m.station_state["image_frame"], frame_ref)
+
+                # 4. 超過 image_until 且不在 speaking 狀態 -> 自動清除 image_frame 並切回 DASHBOARD
+                fake_disp.image.reset_mock()
+                m.station_state["speaking"] = False
+                with mock.patch.object(m, "Image", mock.MagicMock()), \
+                     mock.patch.object(m, "ImageDraw", mock.MagicMock()), \
+                     mock.patch.object(m.time, "sleep") as mock_sleep:
+                    m.render_tft_screen(fake_disp, fake_fonts)
+                mock_sleep.assert_not_called()
+                fake_disp.image.assert_called_once()
+                self.assertEqual(m.station_state["mode"], "DASHBOARD")
+                self.assertIsNone(m.station_state["image_frame"])
+                self.assertEqual(m.station_state["image_until"], 0.0)
+                self.assertEqual(m.station_state["image_caption"], "")
+
+                # 5. 文字（Telegram）找圖分派：同步回傳 TG 訊息；找無本地圖時回覆提示而不呼叫網路
+                with mock.patch.object(m, "send_tg_message") as mock_tg:
+                    self.assertTrue(m.try_handle_image_request("本地找shiba_local圖片", tg_chat_id="999999"))
+                    self.assertEqual(m.station_state["mode"], "IMAGE_VIEW")
+                    mock_tg.assert_called_once()
+                    self.assertIn("shiba_local", mock_tg.call_args.args[1])
+
+                    mock_tg.reset_mock()
+                    self.assertTrue(m.try_handle_image_request("本地找不存在的恐龍照片", tg_chat_id="999999"))
+                    self.assertIn("找不到", self.spoken[-1])
+                    mock_tg.assert_called_once()
+                    self.assertIn("找不到", mock_tg.call_args.args[1])
 
 
 if __name__ == "__main__":

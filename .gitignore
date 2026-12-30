@@ -39,3 +39,4 @@
 __pycache__/
 *.pyc
 !push_github.sh
+!image_viewer.py

@@ -134,6 +134,14 @@ except ImportError:
     emotion_display = None
     HAS_EMOTION_DISPLAY = False
 
+# 選配本地與網路圖片搜尋顯示引擎 (image_viewer.py)
+try:
+    import image_viewer
+    HAS_IMAGE_VIEWER = True
+except ImportError:
+    image_viewer = None
+    HAS_IMAGE_VIEWER = False
+
 BARGE_IN_ENABLED = os.environ.get("BARGE_IN_ENABLED", "true").lower() in ("1", "true", "yes", "on")
 _tts_abort_event = threading.Event()
 _kws_audio_q = queue.Queue(maxsize=30)
@@ -487,6 +495,7 @@ status_led_blue = _init_digital_out(board.D27)
 status_led_green = _init_digital_out(board.D6)
 buzzer = _init_pwm_out(board.D13, frequency=880, duty_cycle=0)
 _buzzer_lock = threading.Lock()
+disp = None
 NEIHU_LAT, NEIHU_LON = 25.0830, 121.5868
 
 # ================= 全域狀態字典 =================
@@ -509,6 +518,7 @@ station_state = {
     "card_title": "", "card_text": "", "card_theme": "AI",
     "card_hold_until": 0.0, "card_hold_total": 4.0,
     "emotion": None, "emotion_start_ts": 0.0, "emotion_until": 0.0,
+    "image_frame": None, "image_until": 0.0, "image_caption": "",
 
     "alarms": [], "timers": [], "ringing_type": None,
 
@@ -1529,6 +1539,8 @@ def tg_polling_worker():
                         speak_async("已取消所有鬧鐘。")
                     elif cmd_head in ("/start", "/help"):
                         send_tg_message(chat_id, f"歡迎使用 AiStation Local Pro V2.10 ({OLLAMA_MODEL})！\n臺灣自然語氣核心與喚醒詞「老法師」已就緒。", "main")
+                    else:
+                        try_handle_image_request(text, tg_chat_id=chat_id)
         except requests.exceptions.RequestException as e:
             Log.file_warn(f"TG Polling 連線異常: {e}", throttle_key="tg_poll_net", min_interval=30.0)
             time.sleep(2)
@@ -3388,6 +3400,45 @@ def _handle_voice_music_delete_flow(user_text: str) -> bool:
     return False
 
 
+def try_handle_image_request(user_text: str, tg_chat_id=None) -> bool:
+    """解析語音或文字找圖需求；命中時呼叫 image_viewer 取得圖片並切換 ST7789 至 IMAGE_VIEW"""
+    if not (HAS_IMAGE_VIEWER and image_viewer is not None):
+        return False
+    source_mode, query = image_viewer.extract_image_request(user_text)
+    if not source_mode or not query:
+        return False
+
+    width = disp.width if isinstance(getattr(disp, "width", None), int) else 240
+    height = disp.height if isinstance(getattr(disp, "height", None), int) else 320
+    img, src_label = image_viewer.get_image_for_display(
+        query, source_mode=source_mode, width=width, height=height
+    )
+    if img is not None:
+        now_ts = time.time()
+        station_state["last_seen_ts"] = now_ts
+        set_screen_power(True)
+        station_state["image_frame"] = img
+        station_state["image_until"] = now_ts + 18.0
+        station_state["image_caption"] = f"{query}（{src_label}）" if src_label else query
+        station_state["emotion"] = None
+        station_state["emotion_start_ts"] = 0.0
+        station_state["emotion_until"] = 0.0
+        station_state["card_hold_until"] = 0.0
+        station_state["mode"] = "IMAGE_VIEW"
+        Log.ok(f"🖼️ [圖片顯示] 關鍵字={query} | 來源={src_label or source_mode} | 維持 18.0s")
+        reply_msg = f"已從{src_label}找到並顯示「{query}」的圖片。" if src_label else f"已在螢幕顯示「{query}」的圖片。"
+        speak_async(reply_msg, preserve_display=True)
+        if tg_chat_id:
+            send_tg_message(tg_chat_id, f"🖼️ {reply_msg}", None)
+        return True
+
+    fail_msg = f"抱歉，目前找不到「{query}」的圖片。"
+    speak_async(fail_msg)
+    if tg_chat_id:
+        send_tg_message(tg_chat_id, f"⚠️ {fail_msg}", None)
+    return True
+
+
 def try_execute_voice_control(cmd: str) -> bool:
     """嘗試執行全套本地控制與高頻聯網直達指令；命中回傳 True"""
     c = (cmd or "").strip()
@@ -3430,6 +3481,10 @@ def try_execute_voice_control(cmd: str) -> bool:
     if any(k in c for k in ("關閉螢幕", "關螢幕", "螢幕休眠", "關掉螢幕")):
         speak_async("好的，即將關閉螢幕。")
         threading.Timer(2.5, lambda: set_screen_power(False)).start()
+        return True
+
+    # 3.5 本地／網路圖片搜尋與 ST7789 顯示（於一般聊天與網路 ping 檢查前優先攔截）
+    if try_handle_image_request(c):
         return True
 
     # 4. 系統狀態 / 環境 / 時間 / 網路 / 空品
@@ -3717,6 +3772,9 @@ def handle_voice_command(recognized_text: str):
     station_state["emotion"] = None
     station_state["emotion_start_ts"] = 0.0
     station_state["emotion_until"] = 0.0
+    station_state["image_frame"] = None
+    station_state["image_until"] = 0.0
+    station_state["image_caption"] = ""
 
     if t == "簡報系統與環境":
         play_tone(1800, 0.06)
@@ -3937,6 +3995,32 @@ def render_tft_screen(disp, fonts, cam_preview=None):
         return
 
     mode = station_state["mode"]
+    if mode == "IMAGE_VIEW":
+        if (
+            not station_state["speaking"]
+            and station_state.get("image_until", 0.0) > 0.0
+            and time.time() >= station_state["image_until"]
+        ):
+            station_state["image_frame"] = None
+            station_state["image_until"] = 0.0
+            station_state["image_caption"] = ""
+            station_state["mode"] = "DASHBOARD"
+            mode = "DASHBOARD"
+        elif station_state.get("image_frame") is not None:
+            backlight.value = True
+            try:
+                disp.image(station_state["image_frame"])
+            except Exception as e:
+                Log.exc(f"TFT 螢幕 SPI 更新異常: {e}", throttle_key="tft_spi", min_interval=10.0)
+            time.sleep(0.25)
+            return
+        else:
+            station_state["image_frame"] = None
+            station_state["image_until"] = 0.0
+            station_state["image_caption"] = ""
+            station_state["mode"] = "DASHBOARD"
+            mode = "DASHBOARD"
+
     if mode == "EMOTION":
         if (
             not station_state["speaking"]
@@ -4399,6 +4483,16 @@ if __name__ == "__main__":
                 station_state["emotion_start_ts"] = 0.0
                 station_state["emotion_until"] = 0.0
                 station_state["mode"] = "DASHBOARD"
+            elif (
+                station_state["mode"] == "IMAGE_VIEW"
+                and not station_state["speaking"]
+                and station_state.get("image_until", 0.0) > 0.0
+                and now >= station_state["image_until"]
+            ):
+                station_state["image_frame"] = None
+                station_state["image_until"] = 0.0
+                station_state["image_caption"] = ""
+                station_state["mode"] = "DASHBOARD"
 
             if station_state.get("waiting_command") and now - station_state.get("command_ts", 0) > 17.5:
                 station_state["waiting_command"] = False
@@ -4427,6 +4521,11 @@ if __name__ == "__main__":
                             station_state["emotion"] = None
                             station_state["emotion_start_ts"] = 0.0
                             station_state["emotion_until"] = 0.0
+                            station_state["mode"] = "DASHBOARD"
+                        elif station_state["mode"] == "IMAGE_VIEW":
+                            station_state["image_frame"] = None
+                            station_state["image_until"] = 0.0
+                            station_state["image_caption"] = ""
                             station_state["mode"] = "DASHBOARD"
                     elif c in ['q', 'Q']:
                         break
@@ -4479,7 +4578,7 @@ if __name__ == "__main__":
             if auth_found:
                 station_state["face_locked"] = True
                 station_state["last_seen_ts"] = station_state["last_auth_face_ts"] = now
-                if station_state["mode"] not in ("RADAR", "INFO_CARD", "EMOTION"):
+                if station_state["mode"] not in ("RADAR", "INFO_CARD", "EMOTION", "IMAGE_VIEW"):
                     station_state["mode"] = "DASHBOARD"
                 _today = datetime.now().strftime("%Y-%m-%d")
                 if 6 <= datetime.now().hour < 11 and station_state.get("last_morning_brief_date") != _today and not station_state["speaking"]:
@@ -4515,7 +4614,7 @@ if __name__ == "__main__":
                     if idle_duration >= SCREEN_OFF_TIMEOUT:
                         if station_state["screen_on"]:
                             enter_screen_sleep(disp)
-                    elif idle_duration >= SPIDER_IDLE_TIMEOUT and station_state["screen_on"]:
+                    elif idle_duration >= SPIDER_IDLE_TIMEOUT and station_state["screen_on"] and station_state["mode"] != "IMAGE_VIEW":
                         station_state["mode"] = "SPIDER"
                 if station_state["presence"] == "WORKING" and idle_duration >= AWAY_TIMEOUT:
                     station_state["presence"] = "AWAY"
