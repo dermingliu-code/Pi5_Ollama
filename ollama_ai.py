@@ -41,12 +41,14 @@ import threading
 import subprocess
 import queue
 import json
+import hashlib
 import random
 import re
 import urllib.request
 from collections import deque, OrderedDict
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 # 處理環境變數 (優先載入 .env 隱藏檔)
 _DOTENV_MISSING = False
@@ -886,6 +888,147 @@ def build_music_inline_keyboard():
     }
 
 
+_tg_image_cb_cache = {}
+
+
+def _make_tg_image_callback_data(path_obj) -> str:
+    """為本地圖片按鈕產生符合 Telegram 64 bytes 上限的 callback_data。"""
+    p_str = str(path_obj)
+    fname = os.path.basename(p_str)
+    direct = f"img_show:{fname}"
+    if len(direct.encode("utf-8")) <= 64:
+        _tg_image_cb_cache[direct] = p_str
+        return direct
+    digest = hashlib.sha1(p_str.encode("utf-8")).hexdigest()[:12]
+    token = f"img_h:{digest}"
+    _tg_image_cb_cache[token] = p_str
+    return token
+
+
+def _resolve_tg_image_callback_path(data: str):
+    """安全解析圖片按鈕 callback_data，僅允許回傳 LOCAL_IMAGES_DIR 內的實體圖檔。"""
+    if not (HAS_IMAGE_VIEWER and image_viewer is not None):
+        return None
+    base_dir = Path(image_viewer.LOCAL_IMAGES_DIR).resolve()
+
+    def _is_valid_local_file(p: Path) -> bool:
+        try:
+            rp = p.resolve()
+            if os.path.commonpath([str(base_dir), str(rp)]) != str(base_dir):
+                return False
+            return rp.is_file() and rp.suffix.lower() in image_viewer.IMAGE_EXTS
+        except Exception:
+            return False
+
+    cached = _tg_image_cb_cache.get(data)
+    if cached:
+        p = Path(cached)
+        if _is_valid_local_file(p):
+            return p
+
+    try:
+        candidates = image_viewer.list_local_images(limit=100)
+    except Exception:
+        candidates = []
+
+    if data.startswith("img_show:"):
+        target_name = data[len("img_show:"):]
+        if not target_name or "/" in target_name or "\\" in target_name or ".." in target_name:
+            return None
+        for p in candidates:
+            if p.name == target_name and _is_valid_local_file(p):
+                return p
+        direct_p = base_dir / target_name
+        if _is_valid_local_file(direct_p):
+            return direct_p
+    elif data.startswith("img_h:"):
+        target_hash = data[len("img_h:"):]
+        for p in candidates:
+            if hashlib.sha1(str(p).encode("utf-8")).hexdigest()[:12] == target_hash and _is_valid_local_file(p):
+                return p
+    return None
+
+
+def build_images_inline_keyboard(limit: int = 6):
+    """建立 Telegram 圖片相簿控制面板 InlineKeyboard。"""
+    rows = [
+        [{"text": "🖼️ 顯示最新本地照片", "callback_data": "img_latest"}],
+    ]
+    if HAS_IMAGE_VIEWER and image_viewer is not None:
+        try:
+            local_imgs = image_viewer.list_local_images(limit=limit)
+        except Exception as e:
+            Log.file_warn(f"列出本地圖片失敗: {e}")
+            local_imgs = []
+        for p in local_imgs:
+            fname = p.name
+            label = (fname[:28] + "…") if len(fname) > 29 else fname
+            cb_data = _make_tg_image_callback_data(p)
+            rows.append([{"text": f"📷 {label}", "callback_data": cb_data}])
+    rows.append([
+        {"text": "✖️ 關閉螢幕圖片", "callback_data": "img_close"},
+        {"text": "🔙 返回主選單", "callback_data": "music_main"},
+    ])
+    return {"inline_keyboard": rows}
+
+
+def build_images_panel_text(limit: int = 6) -> str:
+    """組合圖片相簿面板說明文字。"""
+    cnt = 0
+    if HAS_IMAGE_VIEWER and image_viewer is not None:
+        try:
+            cnt = len(image_viewer.list_local_images(limit=limit))
+        except Exception:
+            cnt = 0
+    status_line = (
+        f"📂 目前列出最新 {cnt} 張本地照片（點擊按鈕即可投影至螢幕）。"
+        if cnt > 0
+        else "📂 目前本地 images/ 目錄尚無照片。"
+    )
+    return (
+        "🖼️ 圖片相簿控制面板\n"
+        f"{status_line}\n\n"
+        "💡 直接傳送照片給機器人，會自動投影至 TFT-LCD 並存入本地 images/ 目錄。"
+    )
+
+
+def _project_image_to_tft(pil_img, caption: str, duration: float = 30.0):
+    """喚醒背光並將已渲染好的 PIL 圖片投影至 ST7789（切換為 IMAGE_VIEW）。"""
+    now_ts = time.time()
+    station_state["last_seen_ts"] = now_ts
+    if not station_state.get("screen_on", False) or not getattr(backlight, "value", True):
+        set_screen_power(True)
+        backlight.value = True
+    station_state["image_frame"] = pil_img
+    station_state["image_caption"] = caption
+    station_state["image_until"] = now_ts + duration
+    station_state["emotion"] = None
+    station_state["emotion_start_ts"] = 0.0
+    station_state["emotion_until"] = 0.0
+    station_state["card_hold_until"] = 0.0
+    station_state["mode"] = "IMAGE_VIEW"
+
+
+def _project_local_image_path_to_tft(img_path, duration: float = 30.0) -> tuple[bool, str]:
+    """讀取本地圖片檔案、等比例渲染並投影至 ST7789。"""
+    if not (HAS_IMAGE_VIEWER and image_viewer is not None):
+        return False, "⚠️ 圖片顯示模組尚未就緒，無法投影照片。"
+    try:
+        p = Path(img_path)
+        raw_bytes = p.read_bytes()
+        width = disp.width if isinstance(getattr(disp, "width", None), int) else 240
+        height = disp.height if isinstance(getattr(disp, "height", None), int) else 320
+        img = image_viewer.render_image_bytes(raw_bytes, width, height)
+        if img is None:
+            return False, f"⚠️ 圖片解碼失敗：{p.name}"
+        _project_image_to_tft(img, p.name, duration=duration)
+        Log.ok(f"🖼️ [TG 相簿投影] 檔案={p.name} | 尺寸={width}x{height} | 顯示 {duration:.1f}s")
+        return True, f"🖼️ 已將本地照片「{p.name}」投影至 TFT-LCD（顯示 {int(duration)} 秒）！"
+    except Exception as e:
+        Log.exc(f"🖼️ 讀取或投影本地照片失敗 ({img_path}): {e}")
+        return False, f"⚠️ 投影本地照片失敗：{e}"
+
+
 def send_tg_message(chat_id, text, menu="main", reply_markup=None):
     if not TG_TOKEN or not chat_id:
         return
@@ -896,6 +1039,8 @@ def send_tg_message(chat_id, text, menu="main", reply_markup=None):
         payload["reply_markup"] = reply_markup
     elif menu == "music":
         payload["reply_markup"] = build_music_inline_keyboard()
+    elif menu == "images":
+        payload["reply_markup"] = build_images_inline_keyboard(limit=6)
     elif menu is not None:
         if menu == "timer":
             kb = [
@@ -912,10 +1057,10 @@ def send_tg_message(chat_id, text, menu="main", reply_markup=None):
         else:
             kb = [
                 [{"text": "📊 系統狀態"}, {"text": "📸 現場畫面"}],
-                [{"text": "🎵 音樂面板"}, {"text": "💡 螢幕喚醒"}],
+                [{"text": "🎵 音樂面板"}, {"text": "🖼️ 圖片相簿"}],
                 [{"text": "⏱ 計時面板"}, {"text": "🔔 鬧鐘面板"}],
-                [{"text": "🛠️ AGY 助理"}, {"text": "🛑 停止音訊"}],
-                [{"text": "📚 知識庫指引"}, {"text": "🤖 AGY指引"}]
+                [{"text": "💡 螢幕喚醒"}, {"text": "🛑 停止音訊"}],
+                [{"text": "🛠️ AGY 助理"}, {"text": "📚 知識庫指引"}, {"text": "🤖 AGY指引"}]
             ]
         payload["reply_markup"] = {"keyboard": kb, "resize_keyboard": True}
 
@@ -1408,6 +1553,51 @@ def handle_tg_callback_query(cb: dict) -> bool:
             send_tg_message(chat_id, "⚠️ 目前沒有正在播放的背景音樂。", "music")
         return True
 
+    if data == "img_latest":
+        if not (HAS_IMAGE_VIEWER and image_viewer is not None):
+            if cb_id:
+                answer_tg_callback_query(cb_id, "圖片模組未就緒")
+            send_tg_message(chat_id, "⚠️ 圖片顯示模組尚未就緒。", None)
+            return True
+        latest_list = image_viewer.list_local_images(limit=1)
+        if not latest_list:
+            if cb_id:
+                answer_tg_callback_query(cb_id, "尚無本地照片")
+            send_tg_message(
+                chat_id,
+                "⚠️ 目前本地 images/ 目錄尚無照片。\n💡 直接傳送照片給機器人，會自動投影至 TFT-LCD 並存入本地 images/ 目錄。",
+                "images",
+            )
+            return True
+        ok, res_msg = _project_local_image_path_to_tft(latest_list[0], duration=30.0)
+        if cb_id:
+            answer_tg_callback_query(cb_id, "已顯示最新本地照片" if ok else "顯示失敗")
+        send_tg_message(chat_id, res_msg, "images")
+        return True
+
+    if data.startswith("img_show:") or data.startswith("img_h:"):
+        target_path = _resolve_tg_image_callback_path(data)
+        if target_path is None:
+            if cb_id:
+                answer_tg_callback_query(cb_id, "找不到該張照片")
+            send_tg_message(chat_id, "⚠️ 找不到指定的本地照片，請重新開啟圖片相簿。", "images")
+            return True
+        ok, res_msg = _project_local_image_path_to_tft(target_path, duration=30.0)
+        if cb_id:
+            answer_tg_callback_query(cb_id, "已投影至 TFT-LCD" if ok else "顯示失敗")
+        send_tg_message(chat_id, res_msg, "images")
+        return True
+
+    if data == "img_close":
+        station_state["image_frame"] = None
+        station_state["image_until"] = 0.0
+        station_state["image_caption"] = ""
+        station_state["mode"] = "DASHBOARD"
+        if cb_id:
+            answer_tg_callback_query(cb_id, "已關閉螢幕圖片")
+        send_tg_message(chat_id, "✖️ 已關閉螢幕圖片，切回儀表板模式。", None)
+        return True
+
     if data == "music_main":
         if cb_id:
             answer_tg_callback_query(cb_id, "已返回主選單")
@@ -1420,7 +1610,7 @@ def handle_tg_callback_query(cb: dict) -> bool:
 
 
 def handle_tg_photo_message(msg: dict, chat_id=None) -> bool:
-    """處理 Telegram 使用者傳送的照片：驗證權限、下載並透過 image_viewer.render_image_bytes 投影至 ST7789"""
+    """處理 Telegram 使用者傳送的照片：驗證權限、下載、存檔至本地 images/ 並透過 image_viewer 投影至 ST7789"""
     cid = str(chat_id if chat_id is not None else (msg or {}).get("chat", {}).get("id", ""))
     if not cid:
         return False
@@ -1470,6 +1660,7 @@ def handle_tg_photo_message(msg: dict, chat_id=None) -> bool:
         )
         r_file.raise_for_status()
         raw_bytes = r_file.content
+        raw_caption = (msg or {}).get("caption", "") or ""
 
         width = disp.width if isinstance(getattr(disp, "width", None), int) else 240
         height = disp.height if isinstance(getattr(disp, "height", None), int) else 320
@@ -1478,24 +1669,19 @@ def handle_tg_photo_message(msg: dict, chat_id=None) -> bool:
             send_tg_message(cid, "⚠️ 照片解碼或轉換失敗，請確認檔案格式後重試。", None)
             return False
 
-        now_ts = time.time()
-        station_state["last_seen_ts"] = now_ts
-        if not station_state.get("screen_on", False) or not getattr(backlight, "value", True):
-            set_screen_power(True)
-            backlight.value = True
+        saved_path = image_viewer.save_telegram_photo(raw_bytes, caption=raw_caption)
+        caption = raw_caption.strip() or "Telegram 照片"
+        _project_image_to_tft(img, caption, duration=30.0)
 
-        caption = ((msg or {}).get("caption") or "").strip() or "Telegram 照片"
-        station_state["image_frame"] = img
-        station_state["image_caption"] = caption
-        station_state["image_until"] = now_ts + 30.0
-        station_state["emotion"] = None
-        station_state["emotion_start_ts"] = 0.0
-        station_state["emotion_until"] = 0.0
-        station_state["card_hold_until"] = 0.0
-        station_state["mode"] = "IMAGE_VIEW"
-
-        Log.ok(f"🖼️ [TG 照片投影] caption={caption!r} | 尺寸={width}x{height} | 顯示 30.0s")
-        send_tg_message(cid, "🖼️ 已將照片投影至樹莓派 TFT-LCD 螢幕（顯示 30 秒）！", None)
+        saved_name = saved_path.name if saved_path is not None else ""
+        Log.ok(
+            f"🖼️ [TG 照片投影] caption={caption!r} | 存檔={saved_name or '失敗'} | 尺寸={width}x{height} | 顯示 30.0s"
+        )
+        if saved_name:
+            reply_msg = f"🖼️ 已投影至 TFT-LCD，並已存檔至 images/{saved_name}（顯示 30 秒）！"
+        else:
+            reply_msg = "🖼️ 已投影至 TFT-LCD（顯示 30 秒），但本地存檔失敗。"
+        send_tg_message(cid, reply_msg, None)
         return True
     except Exception as e:
         Log.exc(f"📱 Telegram 照片下載或投影失敗: {e}")
@@ -1573,6 +1759,8 @@ def tg_polling_worker():
                     elif text == "🎵 音樂面板":
                         _, m_msg = play_music_cmd()
                         send_tg_message(chat_id, f"🎵 {m_msg}", "music")
+                    elif cmd_head == "/images" or text == "🖼️ 圖片相簿":
+                        send_tg_message(chat_id, build_images_panel_text(limit=6), "images")
                     elif text == "⏱ 計時面板":
                         send_tg_message(chat_id, "⏱ 計時器管理面板\n請選擇快捷設定：", "timer")
                     elif text == "🔔 鬧鐘面板":
@@ -3505,6 +3693,8 @@ def _extract_clean_image_request(user_text: str) -> tuple[str, str]:
     source_mode, query = image_viewer.extract_image_request(trimmed)
     if not source_mode or not query:
         return "", ""
+    if query == "__LATEST__":
+        return source_mode, "__LATEST__"
 
     cleaned = query
     if any(k in trimmed for k in ("找圖", "搜圖", "看圖")):
@@ -3523,12 +3713,12 @@ def _extract_clean_image_request(user_text: str) -> tuple[str, str]:
             cleaned,
         ).strip(" ：:，,的")
         cleaned = re.sub(
-            r"^(?:找一下|找一張|找張|找圖|搜圖|看圖|搜尋|搜索|查一下|查查看|查詢|顯示|看一下|看一張|看張|秀出|找|搜|看)",
+            r"^(?:找一下|找一張|找張|找圖|搜圖|看圖|搜尋|搜索|查一下|查查看|查詢|顯示|看一下|看一張|看張|秀出|打開|開啟|從|找|搜|看)",
             "",
             cleaned,
         ).strip(" ：:，,的")
         cleaned = re.sub(
-            r"^(?:一張)?(?:圖片|照片|圖像)",
+            r"^(?:一張)?(?:圖片|照片|相片|圖像)",
             "",
             cleaned,
         ).strip(" ：:，,的")
@@ -3536,7 +3726,9 @@ def _extract_clean_image_request(user_text: str) -> tuple[str, str]:
         if cleaned == prev:
             break
 
-    cleaned = re.sub(r"(?:的)?(?:圖片|照片|圖像|長什麼樣子|長怎樣)$", "", cleaned).strip(" ：:，,的")
+    cleaned = re.sub(r"(?:的)?(?:圖片|照片|相片|圖像|長什麼樣子|長怎樣)$", "", cleaned).strip(" ：:，,的")
+    if source_mode == "local" and (not cleaned or cleaned in ("最新", "剛剛", "剛才", "剛傳", "最後", "這張", "全部")):
+        return "local", "__LATEST__"
     return (source_mode, cleaned) if len(cleaned) >= 1 else ("", "")
 
 
@@ -3561,20 +3753,24 @@ def try_handle_image_request(user_text: str, tg_chat_id=None) -> bool:
             backlight.value = True
         station_state["image_frame"] = img
         station_state["image_until"] = now_ts + 18.0
-        station_state["image_caption"] = f"{query}（{src_label}）" if src_label else query
+        if query == "__LATEST__":
+            station_state["image_caption"] = src_label or "最新本地照片"
+            reply_msg = f"已從{src_label}顯示最新本地照片。" if src_label else "已在螢幕顯示最新本地照片。"
+        else:
+            station_state["image_caption"] = f"{query}（{src_label}）" if src_label else query
+            reply_msg = f"已從{src_label}找到並顯示「{query}」的圖片。" if src_label else f"已在螢幕顯示「{query}」的圖片。"
         station_state["emotion"] = None
         station_state["emotion_start_ts"] = 0.0
         station_state["emotion_until"] = 0.0
         station_state["card_hold_until"] = 0.0
         station_state["mode"] = "IMAGE_VIEW"
         Log.ok(f"🖼️ [圖片顯示] 關鍵字={query} | 來源={src_label or source_mode} | 維持 18.0s")
-        reply_msg = f"已從{src_label}找到並顯示「{query}」的圖片。" if src_label else f"已在螢幕顯示「{query}」的圖片。"
         speak_async(reply_msg, preserve_display=True)
         if tg_chat_id:
             send_tg_message(tg_chat_id, f"🖼️ {reply_msg}", None)
         return True
 
-    fail_msg = f"抱歉，目前找不到「{query}」的圖片。"
+    fail_msg = "抱歉，目前本地相簿中沒有任何照片。" if query == "__LATEST__" else f"抱歉，目前找不到「{query}」的圖片。"
     speak_async(fail_msg)
     if tg_chat_id:
         send_tg_message(tg_chat_id, f"⚠️ {fail_msg}", None)
@@ -4416,6 +4612,7 @@ def _register_tg_bot_menu():
     if not token:
         return
     commands = [
+        {"command": "images", "description": "🖼️ 開啟本地圖片相簿控制面板"},
         {"command": "kb_help", "description": "📚 個人知識庫使用指引"},
         {"command": "kb_list", "description": "📂 查看知識庫檔案清單"},
         {"command": "kb_reload", "description": "🔄 重新載入知識庫索引"},

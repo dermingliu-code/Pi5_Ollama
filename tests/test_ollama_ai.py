@@ -1685,45 +1685,251 @@ class TestOllamaAIV28(unittest.TestCase):
             self.assertTrue(url.endswith("/photos/file_42.jpg"))
             return file_resp
 
-        with mock.patch.object(m, "disp", fake_disp), \
-             mock.patch.object(m, "backlight", fake_bl), \
-             mock.patch.object(m._tg_session, "get", side_effect=_fake_tg_get), \
-             mock.patch.object(m, "send_tg_message") as mock_send:
-            t_before = time.time()
-            ok = m.handle_tg_photo_message({
-                "chat": {"id": 999999},
-                "photo": [{"file_id": "photo_thumb_id"}, {"file_id": "photo_hd_id"}],
-                "caption": "夕陽風景",
-            })
-            t_after = time.time()
+        with tempfile.TemporaryDirectory() as tmp_img_dir:
+            tmp_dir_path = Path(tmp_img_dir)
+            with mock.patch.object(m, "disp", fake_disp), \
+                 mock.patch.object(m, "backlight", fake_bl), \
+                 mock.patch.object(m.image_viewer, "LOCAL_IMAGES_DIR", tmp_dir_path), \
+                 mock.patch.object(m._tg_session, "get", side_effect=_fake_tg_get), \
+                 mock.patch.object(m, "send_tg_message") as mock_send:
+                t_before = time.time()
+                ok = m.handle_tg_photo_message({
+                    "chat": {"id": 999999},
+                    "photo": [{"file_id": "photo_thumb_id"}, {"file_id": "photo_hd_id"}],
+                    "caption": "夕陽風景",
+                })
+                t_after = time.time()
 
-        self.assertTrue(ok)
-        self.assertTrue(m.station_state["screen_on"])
-        self.assertTrue(fake_bl.value)
-        self.assertGreaterEqual(m.station_state["last_seen_ts"], t_before)
-        self.assertEqual(m.station_state["mode"], "IMAGE_VIEW")
-        self.assertIsNotNone(m.station_state["image_frame"])
-        self.assertEqual(m.station_state["image_frame"].size, (240, 320))
-        self.assertEqual(m.station_state["image_caption"], "夕陽風景")
-        self.assertGreaterEqual(m.station_state["image_until"], t_before + 29.8)
-        self.assertLessEqual(m.station_state["image_until"], t_after + 30.2)
-        mock_send.assert_called_once_with(
-            "999999",
-            "🖼️ 已將照片投影至樹莓派 TFT-LCD 螢幕（顯示 30 秒）！",
-            None,
-        )
+            self.assertTrue(ok)
+            self.assertTrue(m.station_state["screen_on"])
+            self.assertTrue(fake_bl.value)
+            self.assertGreaterEqual(m.station_state["last_seen_ts"], t_before)
+            self.assertEqual(m.station_state["mode"], "IMAGE_VIEW")
+            self.assertIsNotNone(m.station_state["image_frame"])
+            self.assertEqual(m.station_state["image_frame"].size, (240, 320))
+            self.assertEqual(m.station_state["image_caption"], "夕陽風景")
+            self.assertGreaterEqual(m.station_state["image_until"], t_before + 29.8)
+            self.assertLessEqual(m.station_state["image_until"], t_after + 30.2)
 
-        # 3. 無 caption 時應預設為 'Telegram 照片'
-        with mock.patch.object(m, "disp", fake_disp), \
-             mock.patch.object(m, "backlight", fake_bl), \
-             mock.patch.object(m._tg_session, "get", side_effect=_fake_tg_get), \
-             mock.patch.object(m, "send_tg_message"):
-            ok_no_cap = m.handle_tg_photo_message({
-                "chat": {"id": 999999},
-                "photo": [{"file_id": "photo_hd_id"}],
-            })
-        self.assertTrue(ok_no_cap)
-        self.assertEqual(m.station_state["image_caption"], "Telegram 照片")
+            saved_files = list(tmp_dir_path.glob("夕陽風景_*.jpg"))
+            self.assertEqual(len(saved_files), 1)
+            self.assertEqual(saved_files[0].read_bytes(), raw_jpg)
+            mock_send.assert_called_once()
+            sent_chat_id, sent_text, sent_menu = mock_send.call_args.args
+            self.assertEqual(sent_chat_id, "999999")
+            self.assertIsNone(sent_menu)
+            self.assertIn(f"已投影至 TFT-LCD，並已存檔至 images/{saved_files[0].name}", sent_text)
+
+            # 3. 無 caption 時應預設為 'Telegram 照片' 且檔名以 tg_ 開頭存檔
+            with mock.patch.object(m, "disp", fake_disp), \
+                 mock.patch.object(m, "backlight", fake_bl), \
+                 mock.patch.object(m.image_viewer, "LOCAL_IMAGES_DIR", tmp_dir_path), \
+                 mock.patch.object(m._tg_session, "get", side_effect=_fake_tg_get), \
+                 mock.patch.object(m, "send_tg_message") as mock_send_no_cap:
+                ok_no_cap = m.handle_tg_photo_message({
+                    "chat": {"id": 999999},
+                    "photo": [{"file_id": "photo_hd_id"}],
+                })
+            self.assertTrue(ok_no_cap)
+            self.assertEqual(m.station_state["image_caption"], "Telegram 照片")
+            tg_files = list(tmp_dir_path.glob("tg_*.jpg"))
+            self.assertEqual(len(tg_files), 1)
+            self.assertIn(f"已投影至 TFT-LCD，並已存檔至 images/{tg_files[0].name}", mock_send_no_cap.call_args.args[1])
+
+    def test_image_viewer_save_telegram_photo(self):
+        """image_viewer.save_telegram_photo：依格式自動存檔（JPEG/PNG/WebP）、清洗 caption，空資料回傳 None"""
+        import io
+        from PIL import Image as RealPILImage
+
+        m = self.mod
+        self.assertTrue(m.HAS_IMAGE_VIEWER)
+
+        jpg_buf = io.BytesIO()
+        RealPILImage.new("RGB", (64, 48), (200, 80, 40)).save(jpg_buf, format="JPEG")
+        png_buf = io.BytesIO()
+        RealPILImage.new("RGB", (64, 48), (40, 120, 220)).save(png_buf, format="PNG")
+        webp_buf = io.BytesIO()
+        RealPILImage.new("RGB", (64, 48), (80, 200, 100)).save(webp_buf, format="WEBP")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            save_dir = Path(tmp_dir) / "images"
+
+            # 1. 空資料應安全回傳 None 且不建立資料夾
+            self.assertIsNone(m.image_viewer.save_telegram_photo(b"", caption="empty", save_dir=save_dir))
+            self.assertFalse(save_dir.exists())
+
+            # 2. 含中文 caption 的 JPEG -> 檔名保留清洗後的中文與 .jpg 副檔名
+            p_jpg = m.image_viewer.save_telegram_photo(jpg_buf.getvalue(), caption="玉山主峰！日出", save_dir=save_dir)
+            self.assertIsNotNone(p_jpg)
+            self.assertTrue(p_jpg.exists())
+            self.assertEqual(p_jpg.parent, save_dir)
+            self.assertTrue(p_jpg.name.startswith("玉山主峰_日出_"))
+            self.assertEqual(p_jpg.suffix, ".jpg")
+            self.assertEqual(p_jpg.read_bytes(), jpg_buf.getvalue())
+
+            # 3. 無 caption 的 PNG -> 檔名為 tg_<timestamp>.png
+            p_png = m.image_viewer.save_telegram_photo(png_buf.getvalue(), caption="", save_dir=save_dir)
+            self.assertIsNotNone(p_png)
+            self.assertTrue(p_png.name.startswith("tg_"))
+            self.assertEqual(p_png.suffix, ".png")
+            self.assertEqual(p_png.read_bytes(), png_buf.getvalue())
+
+            # 4. 含路徑穿越字元的 WebP caption -> 仍安全落在 save_dir 內且為 .webp
+            p_webp = m.image_viewer.save_telegram_photo(webp_buf.getvalue(), caption="../../evil/photo", save_dir=save_dir)
+            self.assertIsNotNone(p_webp)
+            self.assertEqual(p_webp.resolve().parent, save_dir.resolve())
+            self.assertEqual(p_webp.suffix, ".webp")
+            self.assertNotIn("..", p_webp.name)
+
+    def test_image_viewer_local_latest_keyword_and_dispatch(self):
+        """本地最新圖片口令 (__LATEST__)：語意解析、依 mtime 挑選最新檔案，以及語音/文字投影流程"""
+        from PIL import Image as RealPILImage
+
+        m = self.mod
+        latest_phrases = [
+            "看本地圖片",
+            "顯示本地最新相片",
+            "打開本機相簿剛剛的照片",
+            "看一下 images 目錄照片",
+        ]
+        for phrase in latest_phrases:
+            with self.subTest(phrase=phrase):
+                self.assertEqual(m.image_viewer.extract_image_request(phrase), ("local", "__LATEST__"))
+                self.assertEqual(m._extract_clean_image_request(phrase), ("local", "__LATEST__"))
+
+        fake_disp = mock.MagicMock()
+        fake_disp.width = 240
+        fake_disp.height = 320
+
+        with tempfile.TemporaryDirectory() as tmp_img_dir:
+            tmp_path = Path(tmp_img_dir)
+            older = tmp_path / "older_cat.jpg"
+            newer = tmp_path / "newer_sunset.jpg"
+            RealPILImage.new("RGB", (120, 90), (20, 20, 200)).save(older)
+            RealPILImage.new("RGB", (120, 90), (220, 120, 20)).save(newer)
+            os.utime(older, (1700000000, 1700000000))
+            os.utime(newer, (1700001000, 1700001000))
+
+            with mock.patch.object(m, "disp", fake_disp), \
+                 mock.patch.object(m.image_viewer, "_LOCAL_IMAGE_DIRS", [tmp_path]), \
+                 mock.patch.object(m.image_viewer, "fetch_web_image", side_effect=AssertionError("不得觸發網路搜尋")), \
+                 mock.patch.object(m, "send_tg_message") as mock_tg:
+                found = m.image_viewer.find_local_image("__LATEST__")
+                self.assertEqual(found, newer)
+
+                self.assertTrue(m.try_handle_image_request("顯示本地最新相片", tg_chat_id="999999"))
+                self.assertEqual(m.station_state["mode"], "IMAGE_VIEW")
+                self.assertIsNotNone(m.station_state["image_frame"])
+                self.assertIn("newer_sunset.jpg", m.station_state["image_caption"])
+                self.assertNotIn("__LATEST__", self.spoken[-1])
+                self.assertIn("newer_sunset.jpg", self.spoken[-1])
+                mock_tg.assert_called_once()
+                self.assertIn("newer_sunset.jpg", mock_tg.call_args.args[1])
+
+    def test_tg_images_panel_main_menu_and_callbacks(self):
+        """Telegram 主選單圖片相簿按鈕、動態圖片面板（limit=6）與 img_latest / 單張照片 / img_close callback"""
+        from PIL import Image as RealPILImage
+
+        m = self.mod
+
+        class _FakeBacklight:
+            def __init__(self, initial=False):
+                self.value = initial
+
+        posted = []
+
+        def _fake_post(url, json=None, timeout=None):
+            posted.append((url, json))
+            return mock.MagicMock(ok=True, status_code=200, text="ok")
+
+        fake_disp = mock.MagicMock()
+        fake_disp.width = 240
+        fake_disp.height = 320
+        fake_bl = _FakeBacklight(initial=False)
+
+        with tempfile.TemporaryDirectory() as tmp_img_dir:
+            tmp_path = Path(tmp_img_dir)
+            # 建立 7 張本地照片（含 1 張超長中文檔名），驗證 limit=6 與 callback_data <= 64 bytes
+            names = [
+                "img_1.jpg",
+                "img_2.jpg",
+                "img_3.jpg",
+                "img_4.jpg",
+                "img_5.jpg",
+                "超長中文相簿名稱測試超過六十四位元組上限不會爆掉_20261230_160500.jpg",
+                "img_7_latest.jpg",
+            ]
+            base_ts = 1700000000
+            for idx, name in enumerate(names):
+                p = tmp_path / name
+                RealPILImage.new("RGB", (100, 100), (idx * 30, 120, 200)).save(p)
+                os.utime(p, (base_ts + idx * 10, base_ts + idx * 10))
+
+            with mock.patch.object(m, "disp", fake_disp), \
+                 mock.patch.object(m, "backlight", fake_bl), \
+                 mock.patch.object(m.image_viewer, "LOCAL_IMAGES_DIR", tmp_path), \
+                 mock.patch.object(m._tg_session, "post", side_effect=_fake_post):
+                # 1. 主選單 ReplyKeyboard 應含「🖼️ 圖片相簿」按鈕
+                m.send_tg_message("999999", "主選單", "main")
+                main_kb = posted[-1][1]["reply_markup"]["keyboard"]
+                main_texts = [btn["text"] for row in main_kb for btn in row]
+                self.assertIn("🖼️ 圖片相簿", main_texts)
+
+                # 2. 開啟圖片控制面板：驗證說明文字與 InlineKeyboard（最新按鈕 + 6 張照片 + 關閉按鈕）
+                posted.clear()
+                panel_text = m.build_images_panel_text(limit=6)
+                self.assertIn("直接傳送照片給機器人，會自動投影至 TFT-LCD 並存入本地 images/ 目錄", panel_text)
+                m.send_tg_message("999999", panel_text, "images")
+                inline_rows = posted[-1][1]["reply_markup"]["inline_keyboard"]
+                all_btns = [btn for row in inline_rows for btn in row]
+                self.assertIn({"text": "🖼️ 顯示最新本地照片", "callback_data": "img_latest"}, all_btns)
+                self.assertIn({"text": "✖️ 關閉螢幕圖片", "callback_data": "img_close"}, all_btns)
+
+                photo_btns = [
+                    btn for btn in all_btns
+                    if btn["callback_data"].startswith(("img_show:", "img_h:"))
+                ]
+                self.assertEqual(len(photo_btns), 6)
+                self.assertIn("img_7_latest.jpg", photo_btns[0]["text"])
+                for btn in all_btns:
+                    self.assertLessEqual(len(btn["callback_data"].encode("utf-8")), 64)
+
+                # 3. 點擊 img_latest -> 喚醒休眠背光並投影最新照片 img_7_latest.jpg
+                m.station_state["screen_on"] = False
+                fake_bl.value = False
+                ok_latest = m.handle_tg_callback_query({
+                    "id": "cb_latest",
+                    "data": "img_latest",
+                    "message": {"message_id": 20, "chat": {"id": 999999}},
+                })
+                self.assertTrue(ok_latest)
+                self.assertTrue(m.station_state["screen_on"])
+                self.assertTrue(fake_bl.value)
+                self.assertEqual(m.station_state["mode"], "IMAGE_VIEW")
+                self.assertEqual(m.station_state["image_caption"], "img_7_latest.jpg")
+
+                # 4. 點擊超長中文檔名對應按鈕 (img_h:...) -> 正確投影該張照片
+                long_btn = photo_btns[1]
+                self.assertTrue(long_btn["callback_data"].startswith("img_h:"))
+                ok_specific = m.handle_tg_callback_query({
+                    "id": "cb_long",
+                    "data": long_btn["callback_data"],
+                    "message": {"message_id": 21, "chat": {"id": 999999}},
+                })
+                self.assertTrue(ok_specific)
+                self.assertEqual(m.station_state["mode"], "IMAGE_VIEW")
+                self.assertEqual(m.station_state["image_caption"], names[5])
+
+                # 5. 點擊 img_close -> 清除 image_frame 並切回 DASHBOARD
+                ok_close = m.handle_tg_callback_query({
+                    "id": "cb_close",
+                    "data": "img_close",
+                    "message": {"message_id": 22, "chat": {"id": 999999}},
+                })
+                self.assertTrue(ok_close)
+                self.assertEqual(m.station_state["mode"], "DASHBOARD")
+                self.assertIsNone(m.station_state["image_frame"])
+                self.assertEqual(m.station_state["image_until"], 0.0)
 
 
 if __name__ == "__main__":
