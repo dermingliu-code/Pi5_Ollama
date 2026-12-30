@@ -160,6 +160,7 @@ class TestOllamaAIV28(unittest.TestCase):
         m.music_state["thread"] = None
         m.music_state["proc"] = None
         m.music_state["current_song"] = None
+        m.music_state["pending_delete_song"] = None
         m.music_state["playlist"] = []
         m.music_state["idx"] = 0
         m.music_state["stop_event"].set()
@@ -1032,6 +1033,274 @@ class TestOllamaAIV28(unittest.TestCase):
                 self.assertTrue(m.station_state["screen_on"])
                 self.assertTrue(fake_bl.value)
                 self.assertEqual(m.station_state["mode"], "DASHBOARD")
+
+    # -------------------- 23. [Telegram] 音樂面板 InlineKeyboard 與兩段式安全刪歌 --------------------
+    def test_tg_music_inline_keyboard_contains_delete_button(self):
+        """Telegram 音樂控制面板應回傳 InlineKeyboard，並包含「🗑️ 刪除目前歌曲」(music_del_ask) 按鈕"""
+        m = self.mod
+        posted = []
+
+        def _fake_post(url, json=None, timeout=None):
+            posted.append((url, json))
+            return mock.MagicMock(ok=True, status_code=200, text="ok")
+
+        with mock.patch.object(m._tg_session, "post", side_effect=_fake_post):
+            m.send_tg_message("999999", "🎵 音樂控制面板", "music")
+
+        self.assertEqual(len(posted), 1)
+        url, payload = posted[0]
+        self.assertTrue(url.endswith("/sendMessage"))
+        self.assertIn("reply_markup", payload)
+        self.assertIn("inline_keyboard", payload["reply_markup"])
+        buttons = [btn for row in payload["reply_markup"]["inline_keyboard"] for btn in row]
+        self.assertIn({"text": "🗑️ 刪除目前歌曲", "callback_data": "music_del_ask"}, buttons)
+
+    def test_tg_music_delete_ask_and_cancel_flow(self):
+        """兩段式刪歌：未授權攔截、未播保護、詢問顯示檔名與確認/取消按鈕、點擊取消不刪檔並更新訊息"""
+        m = self.mod
+        posted = []
+
+        def _fake_post(url, json=None, timeout=None):
+            posted.append((url, json))
+            return mock.MagicMock(ok=True, status_code=200, text="ok")
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            mp3_dir = Path(tmp_root) / "mp3"
+            mp3_dir.mkdir(parents=True, exist_ok=True)
+            song_a = mp3_dir / "dislike_song.mp3"
+            song_a.write_bytes(b"fake-mp3-data")
+
+            with mock.patch.object(m, "BASE_DIR", tmp_root), \
+                 mock.patch.object(m._tg_session, "post", side_effect=_fake_post):
+                # 1. 未授權 Chat ID 應攔截
+                ok_unauth = m.handle_tg_callback_query({
+                    "id": "cb_unauth",
+                    "data": "music_del_ask",
+                    "message": {"message_id": 10, "chat": {"id": 123456}},
+                })
+                self.assertFalse(ok_unauth)
+                self.assertTrue(posted[-1][0].endswith("/answerCallbackQuery"))
+                self.assertTrue(posted[-1][1].get("show_alert"))
+
+                # 2. 目前沒有正在播放歌曲時點擊 music_del_ask -> 不傳送確認刪除按鈕
+                posted.clear()
+                ok_idle = m.handle_tg_callback_query({
+                    "id": "cb_idle",
+                    "data": "music_del_ask",
+                    "message": {"message_id": 11, "chat": {"id": 999999}},
+                })
+                self.assertTrue(ok_idle)
+                self.assertIsNone(m.music_state["pending_delete_song"])
+                send_calls = [p for u, p in posted if u.endswith("/sendMessage")]
+                self.assertEqual(len(send_calls), 1)
+                self.assertIn("沒有正在播放", send_calls[0]["text"])
+
+                # 3. 播放中點擊 music_del_ask -> 顯示檔名與確認/取消兩個 Inline 按鈕
+                posted.clear()
+                fake_thread = mock.MagicMock()
+                fake_thread.is_alive.return_value = True
+                m.music_state["thread"] = fake_thread
+                m.music_state["stop_event"].clear()
+                m.music_state["current_song"] = str(song_a)
+                m.music_state["playlist"] = [str(song_a)]
+                m.music_state["idx"] = 1
+
+                ok_ask = m.handle_tg_callback_query({
+                    "id": "cb_ask",
+                    "data": "music_del_ask",
+                    "message": {"message_id": 12, "chat": {"id": 999999}},
+                })
+                self.assertTrue(ok_ask)
+                self.assertEqual(m.music_state["pending_delete_song"], str(song_a))
+                send_calls = [p for u, p in posted if u.endswith("/sendMessage")]
+                self.assertEqual(len(send_calls), 1)
+                self.assertIn("dislike_song.mp3", send_calls[0]["text"])
+                kb_btns = [
+                    btn
+                    for row in send_calls[0]["reply_markup"]["inline_keyboard"]
+                    for btn in row
+                ]
+                self.assertEqual(
+                    kb_btns,
+                    [
+                        {"text": "✅ 確認永久刪除", "callback_data": "music_del_confirm"},
+                        {"text": "❌ 取消", "callback_data": "music_del_cancel"},
+                    ],
+                )
+
+                # 4. 點擊 music_del_cancel -> 更新訊息為「已取消刪除操作」且實體檔未被刪除
+                posted.clear()
+                ok_cancel = m.handle_tg_callback_query({
+                    "id": "cb_cancel",
+                    "data": "music_del_cancel",
+                    "message": {"message_id": 99, "chat": {"id": 999999}},
+                })
+                self.assertTrue(ok_cancel)
+                self.assertIsNone(m.music_state["pending_delete_song"])
+                self.assertTrue(song_a.exists())
+                edit_calls = [p for u, p in posted if u.endswith("/editMessageText")]
+                self.assertEqual(len(edit_calls), 1)
+                self.assertEqual(edit_calls[0]["message_id"], 99)
+                self.assertEqual(edit_calls[0]["text"], "已取消刪除操作")
+
+    def test_tg_music_delete_confirm_deletes_updates_playlist_and_autoplays_next(self):
+        """點擊 music_del_confirm：先停止播放釋放檔案、刪除暫存 mp3、更新播放清單、有剩餘歌自動播下一首並更新確認訊息"""
+        m = self.mod
+        posted = []
+
+        def _fake_post(url, json=None, timeout=None):
+            posted.append((url, json))
+            return mock.MagicMock(ok=True, status_code=200, text="ok")
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            mp3_dir = Path(tmp_root) / "mp3"
+            mp3_dir.mkdir(parents=True, exist_ok=True)
+            song_1 = mp3_dir / "bad_track.mp3"
+            song_2 = mp3_dir / "good_track.mp3"
+            song_1.write_bytes(b"bad-audio")
+            song_2.write_bytes(b"good-audio")
+
+            fake_thread = mock.MagicMock()
+            fake_thread.is_alive.return_value = True
+            fake_proc = mock.MagicMock()
+
+            m.music_state["thread"] = fake_thread
+            m.music_state["proc"] = fake_proc
+            m.music_state["stop_event"].clear()
+            m.music_state["current_song"] = str(song_1)
+            m.music_state["playlist"] = [str(song_1), str(song_2)]
+            m.music_state["idx"] = 1
+
+            with mock.patch.object(m, "BASE_DIR", tmp_root), \
+                 mock.patch.object(m._tg_session, "post", side_effect=_fake_post), \
+                 mock.patch.object(m, "play_music_cmd", return_value=(True, "為您隨機播放音樂。")) as mock_play:
+                # 階段一：點擊詢問
+                self.assertTrue(m.handle_tg_callback_query({
+                    "id": "cb_ask_1",
+                    "data": "music_del_ask",
+                    "message": {"message_id": 20, "chat": {"id": 999999}},
+                }))
+                # 階段二：確認永久刪除
+                posted.clear()
+                self.assertTrue(m.handle_tg_callback_query({
+                    "id": "cb_confirm_1",
+                    "data": "music_del_confirm",
+                    "message": {"message_id": 21, "chat": {"id": 999999}},
+                }))
+
+                # 確認先停止播放釋放程序與執行緒
+                self.assertTrue(m.music_state["stop_event"].is_set())
+                fake_proc.kill.assert_called()
+                fake_proc.wait.assert_called()
+                fake_thread.join.assert_called()
+
+                # 確認僅刪除目標檔案並保留其他歌曲、更新播放清單、自動播放下一首
+                self.assertFalse(song_1.exists())
+                self.assertTrue(song_2.exists())
+                self.assertEqual(m.music_state["playlist"], [str(song_2)])
+                self.assertEqual(m.music_state["idx"], 0)
+                self.assertIsNone(m.music_state["current_song"])
+                mock_play.assert_called_once()
+
+                edit_calls = [p for u, p in posted if u.endswith("/editMessageText")]
+                self.assertEqual(len(edit_calls), 1)
+                self.assertEqual(edit_calls[0]["message_id"], 21)
+                self.assertIn("bad_track.mp3", edit_calls[0]["text"])
+                self.assertIn("自動播放下一首", edit_calls[0]["text"])
+
+                # 刪除最後一首歌 -> 不應觸發 play_music_cmd，並回報已無其他歌曲
+                mock_play.reset_mock()
+                posted.clear()
+                m.music_state["thread"] = fake_thread
+                m.music_state["proc"] = fake_proc
+                m.music_state["stop_event"].clear()
+                m.music_state["current_song"] = str(song_2)
+                m.music_state["playlist"] = [str(song_2)]
+                m.music_state["idx"] = 1
+
+                self.assertTrue(m.handle_tg_callback_query({
+                    "id": "cb_ask_2",
+                    "data": "music_del_ask",
+                    "message": {"message_id": 22, "chat": {"id": 999999}},
+                }))
+                posted.clear()
+                self.assertTrue(m.handle_tg_callback_query({
+                    "id": "cb_confirm_2",
+                    "data": "music_del_confirm",
+                    "message": {"message_id": 23, "chat": {"id": 999999}},
+                }))
+
+                self.assertFalse(song_2.exists())
+                self.assertEqual(m.music_state["playlist"], [])
+                mock_play.assert_not_called()
+                edit_calls2 = [p for u, p in posted if u.endswith("/editMessageText")]
+                self.assertEqual(len(edit_calls2), 1)
+                self.assertIn("good_track.mp3", edit_calls2[0]["text"])
+                self.assertIn("已無其他歌曲", edit_calls2[0]["text"])
+
+    def test_tg_music_delete_path_security_guards(self):
+        """路徑防護：拒絕刪除 mp3 目錄外檔案、../ 路徑穿越、同前綴目錄、非 .mp3 檔與符號連結"""
+        m = self.mod
+        posted = []
+
+        def _fake_post(url, json=None, timeout=None):
+            posted.append((url, json))
+            return mock.MagicMock(ok=True, status_code=200, text="ok")
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            root = Path(tmp_root)
+            mp3_dir = root / "mp3"
+            mp3_dir.mkdir(parents=True, exist_ok=True)
+            sibling_dir = root / "mp3_evil"
+            sibling_dir.mkdir(parents=True, exist_ok=True)
+
+            outside_mp3 = root / "outside.mp3"
+            outside_mp3.write_bytes(b"keep-outside")
+            sibling_mp3 = sibling_dir / "trick.mp3"
+            sibling_mp3.write_bytes(b"keep-sibling")
+            non_mp3_inside = mp3_dir / "important.txt"
+            non_mp3_inside.write_text("keep-txt", encoding="utf-8")
+            fake_dir_mp3 = mp3_dir / "folder.mp3"
+            fake_dir_mp3.mkdir()
+            symlink_escape = mp3_dir / "escape.mp3"
+            os.symlink(str(outside_mp3), str(symlink_escape))
+            traversal_path = os.path.join(str(mp3_dir), "..", "outside.mp3")
+
+            unsafe_cases = [
+                ("outside_dir", str(outside_mp3)),
+                ("path_traversal", traversal_path),
+                ("sibling_prefix", str(sibling_mp3)),
+                ("non_mp3_file", str(non_mp3_inside)),
+                ("symlink_escape", str(symlink_escape)),
+                ("directory_named_mp3", str(fake_dir_mp3)),
+                ("mp3_dir_itself", str(mp3_dir)),
+            ]
+
+            with mock.patch.object(m, "BASE_DIR", tmp_root), \
+                 mock.patch.object(m._tg_session, "post", side_effect=_fake_post), \
+                 mock.patch.object(m, "play_music_cmd") as mock_play:
+                for label, bad_path in unsafe_cases:
+                    with self.subTest(case=label):
+                        posted.clear()
+                        m.music_state["pending_delete_song"] = bad_path
+                        m.music_state["current_song"] = bad_path
+                        self.assertTrue(m.handle_tg_callback_query({
+                            "id": f"cb_{label}",
+                            "data": "music_del_confirm",
+                            "message": {"message_id": 50, "chat": {"id": 999999}},
+                        }))
+                        edit_calls = [p for u, p in posted if u.endswith("/editMessageText")]
+                        self.assertEqual(len(edit_calls), 1)
+                        self.assertIn("刪除遭拒", edit_calls[0]["text"])
+
+                mock_play.assert_not_called()
+
+            # 確認所有受保護檔案與目錄均完好無損
+            self.assertTrue(outside_mp3.exists())
+            self.assertTrue(sibling_mp3.exists())
+            self.assertTrue(non_mp3_inside.exists())
+            self.assertTrue(fake_dir_mp3.is_dir())
+            self.assertTrue(os.path.islink(symlink_escape))
 
 
 if __name__ == "__main__":

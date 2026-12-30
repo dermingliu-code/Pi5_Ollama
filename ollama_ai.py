@@ -525,9 +525,11 @@ station_state = {
     "latest_frame_ts": 0.0
 }
 
+music_delete_lock = threading.Lock()
 music_state = {
     "thread": None, "stop_event": threading.Event(), "skip_event": threading.Event(),
-    "playlist": [], "idx": 0, "proc": None, "current_song": None
+    "playlist": [], "idx": 0, "proc": None, "current_song": None,
+    "pending_delete_song": None,
 }
 
 agy_lock = threading.Lock()
@@ -848,20 +850,42 @@ def stop_all_audio_cmd():
 
 
 # ================= Telegram 動態面板與文字工具 =================
-def send_tg_message(chat_id, text, menu="main"):
+def build_music_inline_keyboard():
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "⏮ 上一首", "callback_data": "music_prev"},
+                {"text": "⏹ 停止音樂", "callback_data": "music_stop"},
+                {"text": "⏭ 下一首", "callback_data": "music_next"},
+            ],
+            [
+                {"text": "🔉 音量減", "callback_data": "music_vol_down"},
+                {"text": "❤️ 加入最愛", "callback_data": "music_fav"},
+                {"text": "🔊 音量加", "callback_data": "music_vol_up"},
+            ],
+            [
+                {"text": "🗑️ 刪除目前歌曲", "callback_data": "music_del_ask"},
+            ],
+            [
+                {"text": "🛑 停止音訊", "callback_data": "music_stop_all"},
+                {"text": "🔙 返回主選單", "callback_data": "music_main"},
+            ],
+        ]
+    }
+
+
+def send_tg_message(chat_id, text, menu="main", reply_markup=None):
     if not TG_TOKEN or not chat_id:
         return
     url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
     payload = {"chat_id": chat_id, "text": text}
 
-    if menu is not None:
-        if menu == "music":
-            kb = [
-                [{"text": "⏮ 上一首"}, {"text": "⏹ 停止音樂"}, {"text": "⏭ 下一首"}],
-                [{"text": "🔉 音量減"}, {"text": "❤️ 加入最愛"}, {"text": "🔊 音量加"}],
-                [{"text": "🛑 停止音訊"}, {"text": "🔙 返回主選單"}]
-            ]
-        elif menu == "timer":
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
+    elif menu == "music":
+        payload["reply_markup"] = build_music_inline_keyboard()
+    elif menu is not None:
+        if menu == "timer":
             kb = [
                 [{"text": "⏱ +1 分鐘"}, {"text": "⏱ +5 分鐘"}, {"text": "⏱ +10 分鐘"}],
                 [{"text": "🛑 取消計時"}, {"text": "👀 查看狀態"}],
@@ -889,6 +913,46 @@ def send_tg_message(chat_id, text, menu="main"):
             Log.file_warn(f"TG sendMessage HTTP {resp.status_code}: {resp.text[:200]}", throttle_key="tg_send_http", min_interval=5.0)
     except Exception as e:
         Log.file_warn(f"TG sendMessage 失敗: {e}", throttle_key="tg_send_err", min_interval=5.0)
+
+
+def answer_tg_callback_query(callback_query_id, text=None, show_alert=False):
+    if not TG_TOKEN or not callback_query_id:
+        return
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/answerCallbackQuery"
+    payload = {"callback_query_id": callback_query_id}
+    if text:
+        payload["text"] = text
+    if show_alert:
+        payload["show_alert"] = True
+    try:
+        resp = _tg_session.post(url, json=payload, timeout=8)
+        if not resp.ok:
+            Log.file_warn(
+                f"TG answerCallbackQuery HTTP {resp.status_code}: {resp.text[:200]}",
+                throttle_key="tg_cb_http",
+                min_interval=5.0,
+            )
+    except Exception as e:
+        Log.file_warn(f"TG answerCallbackQuery 失敗: {e}", throttle_key="tg_cb_err", min_interval=5.0)
+
+
+def edit_tg_message(chat_id, message_id, text, reply_markup=None):
+    if not TG_TOKEN or not chat_id or message_id is None:
+        return
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/editMessageText"
+    payload = {"chat_id": chat_id, "message_id": message_id, "text": text}
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
+    try:
+        resp = _tg_session.post(url, json=payload, timeout=8)
+        if not resp.ok:
+            Log.file_warn(
+                f"TG editMessageText HTTP {resp.status_code}: {resp.text[:200]}",
+                throttle_key="tg_edit_http",
+                min_interval=5.0,
+            )
+    except Exception as e:
+        Log.file_warn(f"TG editMessageText 失敗: {e}", throttle_key="tg_edit_err", min_interval=5.0)
 
 
 def send_tg_long_message(chat_id, text, menu=None, chunk_size=3800):
@@ -1087,6 +1151,257 @@ def mark_current_song_favorite():
         return "ERROR", str(e)
 
 
+def _is_safe_mp3_path(file_path, mp3_dir=None):
+    """嚴格驗證待刪除目標必須為專案 mp3 目錄內的實體 .mp3 檔案，防範路徑穿越與符號連結逃逸。"""
+    if not file_path or not isinstance(file_path, str):
+        return False, "無效的檔案路徑"
+    if "\x00" in file_path:
+        return False, "檔案路徑包含非法字元"
+
+    base_mp3_dir = mp3_dir or os.path.join(BASE_DIR, "mp3")
+    abs_mp3_dir = os.path.abspath(base_mp3_dir)
+    real_mp3_dir = os.path.realpath(base_mp3_dir)
+    abs_target = os.path.abspath(file_path)
+    real_target = os.path.realpath(file_path)
+
+    try:
+        if os.path.commonpath([abs_mp3_dir, abs_target]) != abs_mp3_dir:
+            return False, "檔案路徑超出專案 mp3 目錄範圍"
+        if os.path.commonpath([real_mp3_dir, real_target]) != real_mp3_dir:
+            return False, "實際檔案路徑超出專案 mp3 目錄範圍"
+    except ValueError:
+        return False, "檔案路徑不在允許的目錄範圍內"
+
+    if abs_target == abs_mp3_dir or real_target == real_mp3_dir:
+        return False, "不可刪除 mp3 目錄本身"
+    if os.path.islink(file_path):
+        return False, "基於安全原則拒絕刪除符號連結檔案"
+    if os.path.splitext(real_target)[1].lower() != ".mp3":
+        return False, "僅允許刪除 .mp3 音樂檔案"
+    if not os.path.isfile(real_target):
+        return False, "找不到指定的音樂檔案"
+    return True, real_target
+
+
+def delete_current_song_cmd(song_path=None):
+    """先停止播放釋放檔案、嚴格驗證路徑位於專案 mp3 目錄內、刪除實體檔並更新播放清單，有剩餘歌曲則自動播下一首。"""
+    with music_delete_lock:
+        target = song_path if song_path is not None else (
+            music_state.get("pending_delete_song") or music_state.get("current_song")
+        )
+        music_state["pending_delete_song"] = None
+        if not target:
+            return "NONE", "⚠️ 目前沒有可刪除的歌曲。"
+
+        # 1. 先停止目前音樂播放並等待釋放檔案控制權
+        stop_music_cmd()
+        proc = music_state.get("proc")
+        if proc:
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+            music_state["proc"] = None
+        worker_t = music_state.get("thread")
+        if worker_t and worker_t is not threading.current_thread():
+            try:
+                if worker_t.is_alive():
+                    worker_t.join(timeout=1.5)
+            except Exception:
+                pass
+
+        # 2. 嚴格驗證檔案路徑位於專案 mp3 目錄內
+        mp3_dir = os.path.join(BASE_DIR, "mp3")
+        ok_path, path_or_err = _is_safe_mp3_path(target, mp3_dir=mp3_dir)
+        if not ok_path:
+            Log.warn(f"⛔ 拒絕刪除歌曲檔案 ({target}): {path_or_err}")
+            return "INVALID", f"⛔ 刪除遭拒：{path_or_err}"
+
+        real_target = path_or_err
+        filename = os.path.basename(real_target)
+
+        # 3. 刪除實體檔案
+        try:
+            os.remove(real_target)
+        except Exception as e:
+            Log.exc(f"刪除歌曲檔案失敗 ({real_target}): {e}")
+            return "ERROR", f"⚠️ 刪除檔案失敗：{e}"
+
+        # 4. 更新播放清單與目前曲目狀態
+        old_playlist = list(music_state.get("playlist") or [])
+        old_idx = int(music_state.get("idx") or 0)
+        new_playlist = []
+        removed_before_idx = 0
+        for i, p in enumerate(old_playlist):
+            try:
+                same = (p == target) or (os.path.realpath(p) == real_target)
+            except Exception:
+                same = (p == target)
+            if same:
+                if i < old_idx:
+                    removed_before_idx += 1
+            else:
+                new_playlist.append(p)
+        music_state["playlist"] = new_playlist
+        music_state["idx"] = max(0, min(old_idx - removed_before_idx, len(new_playlist)))
+        if music_state.get("current_song") == target:
+            music_state["current_song"] = None
+
+        Log.ok(f"🗑️ 已永久刪除歌曲檔案: {filename}")
+
+        # 5. 若還有其他歌曲則自動播放下一首
+        remaining = glob.glob(os.path.join(mp3_dir, "*.mp3"))
+        if remaining:
+            played_ok, play_msg = play_music_cmd()
+            if played_ok:
+                return "OK", f"🗑️ 已永久刪除歌曲：{filename}\n⏭️ 尚餘 {len(remaining)} 首歌曲，已自動播放下一首。"
+            return "OK", f"🗑️ 已永久刪除歌曲：{filename}\n⚠️ 自動播放下一首失敗：{play_msg}"
+
+        music_state["playlist"] = []
+        music_state["idx"] = 0
+        music_state["current_song"] = None
+        return "OK", f"🗑️ 已永久刪除歌曲：{filename}\nℹ️ 音樂資料夾目前已無其他歌曲。"
+
+
+def handle_tg_callback_query(cb: dict) -> bool:
+    """處理 Telegram InlineKeyboard CallbackQuery（包含音樂控制與兩段式刪歌確認）。"""
+    if not isinstance(cb, dict):
+        return False
+    cb_id = str(cb.get("id") or "")
+    data = (cb.get("data") or "").strip()
+    msg = cb.get("message") or {}
+    chat_id = str((msg.get("chat") or {}).get("id", ""))
+    message_id = msg.get("message_id")
+
+    if not data or not chat_id:
+        if cb_id:
+            answer_tg_callback_query(cb_id)
+        return False
+
+    if not TG_ALLOWED_CHAT_ID or chat_id != TG_ALLOWED_CHAT_ID:
+        Log.warn(f"📱 攔截未授權 Telegram Callback 存取 (ChatID: {chat_id}, data: {data})")
+        if cb_id:
+            answer_tg_callback_query(cb_id, "⚠️ 未授權存取", show_alert=True)
+        return False
+
+    Log.ai(f"📱 TG Callback: {data}")
+
+    if data == "music_del_ask":
+        cur = music_state.get("current_song")
+        if not cur or not is_music_playing():
+            music_state["pending_delete_song"] = None
+            if cb_id:
+                answer_tg_callback_query(cb_id, "目前沒有正在播放的歌曲")
+            send_tg_message(chat_id, "⚠️ 目前沒有正在播放的背景音樂，無法執行刪除。", "music")
+            return True
+
+        filename = os.path.basename(cur)
+        music_state["pending_delete_song"] = cur
+        if cb_id:
+            answer_tg_callback_query(cb_id, "請確認是否永久刪除")
+        confirm_kb = {
+            "inline_keyboard": [
+                [
+                    {"text": "✅ 確認永久刪除", "callback_data": "music_del_confirm"},
+                    {"text": "❌ 取消", "callback_data": "music_del_cancel"},
+                ]
+            ]
+        }
+        send_tg_message(
+            chat_id,
+            f"⚠️ 確定要永久刪除目前播放的歌曲嗎？\n\n🎵 檔名：{filename}\n\n此操作將從硬碟永久移除檔案，無法復原。",
+            menu=None,
+            reply_markup=confirm_kb,
+        )
+        return True
+
+    if data == "music_del_confirm":
+        status, result_msg = delete_current_song_cmd()
+        if cb_id:
+            answer_tg_callback_query(cb_id, "已永久刪除歌曲" if status == "OK" else "刪除未完成")
+        if message_id is not None:
+            edit_tg_message(chat_id, message_id, result_msg)
+        else:
+            send_tg_message(chat_id, result_msg, None)
+        return True
+
+    if data == "music_del_cancel":
+        music_state["pending_delete_song"] = None
+        if cb_id:
+            answer_tg_callback_query(cb_id, "已取消")
+        if message_id is not None:
+            edit_tg_message(chat_id, message_id, "已取消刪除操作")
+        else:
+            send_tg_message(chat_id, "已取消刪除操作", None)
+        return True
+
+    if data == "music_next":
+        _, m_msg = next_music_cmd()
+        if cb_id:
+            answer_tg_callback_query(cb_id, m_msg)
+        send_tg_message(chat_id, f"⏭ {m_msg}", "music")
+        return True
+
+    if data == "music_prev":
+        _, m_msg = prev_music_cmd()
+        if cb_id:
+            answer_tg_callback_query(cb_id, m_msg)
+        send_tg_message(chat_id, f"⏮ {m_msg}", "music")
+        return True
+
+    if data == "music_stop" or data == "music_stop_all":
+        stop_all_audio_cmd()
+        if cb_id:
+            answer_tg_callback_query(cb_id, "已停止音樂與音訊")
+        send_tg_message(chat_id, "🛑 響鈴與音樂已全面停止。", None)
+        return True
+
+    if data == "music_vol_up":
+        v_msg = adjust_volume_cmd(delta=0.25)
+        if cb_id:
+            answer_tg_callback_query(cb_id, v_msg)
+        send_tg_message(chat_id, f"🔊 {v_msg}", "music")
+        return True
+
+    if data == "music_vol_down":
+        v_msg = adjust_volume_cmd(delta=-0.25)
+        if cb_id:
+            answer_tg_callback_query(cb_id, v_msg)
+        send_tg_message(chat_id, f"🔉 {v_msg}", "music")
+        return True
+
+    if data == "music_fav":
+        status, info = mark_current_song_favorite()
+        if status == "OK":
+            if cb_id:
+                answer_tg_callback_query(cb_id, "已加入最愛")
+            send_tg_message(chat_id, f"❤️ 已將《{info}》加入最愛！\n未來洗牌時將享有 60% 的最高抽取率。", "music")
+            play_tone(2000, 0.1)
+        elif status == "ALREADY":
+            if cb_id:
+                answer_tg_callback_query(cb_id, "已在最愛清單中")
+            send_tg_message(chat_id, "❤️ 這首歌已經在您的最愛清單中囉！", "music")
+        elif status == "ERROR":
+            if cb_id:
+                answer_tg_callback_query(cb_id, "更名失敗")
+            send_tg_message(chat_id, "⚠️ 實體檔案更名失敗，請檢查目錄權限。", "music")
+        else:
+            if cb_id:
+                answer_tg_callback_query(cb_id, "目前沒有播放中的音樂")
+            send_tg_message(chat_id, "⚠️ 目前沒有正在播放的背景音樂。", "music")
+        return True
+
+    if data == "music_main":
+        if cb_id:
+            answer_tg_callback_query(cb_id, "已返回主選單")
+        send_tg_message(chat_id, "🏠 已返回主選單。", "main")
+        return True
+
+    if cb_id:
+        answer_tg_callback_query(cb_id)
+    return False
+
+
 def tg_polling_worker():
     offset = 0
     Log.sys("📱 Telegram 動態面板與 AGY 安全橋接已啟動...")
@@ -1097,6 +1412,9 @@ def tg_polling_worker():
             if res.get("ok"):
                 for item in res["result"]:
                     offset = item["update_id"] + 1
+                    if "callback_query" in item:
+                        handle_tg_callback_query(item["callback_query"])
+                        continue
                     msg = item.get("message", {})
                     chat_id = str(msg.get("chat", {}).get("id", ""))
                     text = (msg.get("text") or "").strip()
