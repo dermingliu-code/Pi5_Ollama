@@ -1570,6 +1570,161 @@ class TestOllamaAIV28(unittest.TestCase):
                     mock_tg.assert_called_once()
                     self.assertIn("找不到", mock_tg.call_args.args[1])
 
+    def test_image_viewer_render_image_bytes(self):
+        """image_viewer.render_image_bytes：支援 JPEG/RGBA PNG 二進位資料等比例渲染，異常資料安全回傳 None"""
+        import io
+        from PIL import Image as RealPILImage
+
+        m = self.mod
+        self.assertTrue(m.HAS_IMAGE_VIEWER)
+
+        # 1. 合法 JPEG（橫向 320x160）-> 轉成 240x320 RGB 畫面
+        jpg_buf = io.BytesIO()
+        RealPILImage.new("RGB", (320, 160), (180, 90, 40)).save(jpg_buf, format="JPEG")
+        out_jpg = m.image_viewer.render_image_bytes(jpg_buf.getvalue(), 240, 320)
+        self.assertIsNotNone(out_jpg)
+        self.assertEqual(out_jpg.mode, "RGB")
+        self.assertEqual(out_jpg.size, (240, 320))
+        # 中心點應呈現原圖色系，而非全黑背景
+        r, g, b = out_jpg.getpixel((120, 160))
+        self.assertGreater(r, 120)
+
+        # 2. 合法 RGBA PNG（直向 120x300）自訂尺寸 -> 轉成 160x120 RGB 畫面
+        png_buf = io.BytesIO()
+        RealPILImage.new("RGBA", (120, 300), (40, 160, 220, 180)).save(png_buf, format="PNG")
+        out_png = m.image_viewer.render_image_bytes(png_buf.getvalue(), 160, 120)
+        self.assertIsNotNone(out_png)
+        self.assertEqual(out_png.mode, "RGB")
+        self.assertEqual(out_png.size, (160, 120))
+
+        # 3. 損毀或空白二進位資料 -> 不拋例外，回傳 None
+        self.assertIsNone(m.image_viewer.render_image_bytes(b"not-a-valid-image", 240, 320))
+        self.assertIsNone(m.image_viewer.render_image_bytes(b"", 240, 320))
+
+    def test_image_viewer_clean_query_and_wiki_fallback_integration(self):
+        """找圖整合流程：口語前綴與語氣詞應正確清洗並呼叫新版 get_image_for_display() 顯示於 ST7789"""
+        from PIL import Image as RealPILImage
+
+        m = self.mod
+        cases = [
+            ("給我瑞士馬特洪峰的照片。", ("auto", "瑞士馬特洪峰")),
+            ("找本地圖片測試。", ("local", "測試")),
+            ("你可以幫我找柴犬的圖片嗎？", ("auto", "柴犬")),
+            ("搜圖 柴犬", ("web", "柴犬")),
+            ("找張惠妹的照片", ("auto", "張惠妹")),
+            ("從本地相簿找Iris照片", ("local", "Iris")),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(m._extract_clean_image_request(text), expected)
+
+        fake_disp = mock.MagicMock()
+        fake_disp.width = 240
+        fake_disp.height = 320
+        rendered_img = RealPILImage.new("RGB", (240, 320), (10, 14, 23))
+
+        with mock.patch.object(m, "disp", fake_disp), \
+             mock.patch.object(
+                 m.image_viewer,
+                 "get_image_for_display",
+                 return_value=(rendered_img, "維基百科圖庫"),
+             ) as mock_get:
+            self.assertTrue(m.try_handle_image_request("給我瑞士馬特洪峰的照片。"))
+
+        mock_get.assert_called_once_with("瑞士馬特洪峰", source_mode="auto", width=240, height=320)
+        self.assertEqual(m.station_state["mode"], "IMAGE_VIEW")
+        self.assertIs(m.station_state["image_frame"], rendered_img)
+        self.assertEqual(m.station_state["image_caption"], "瑞士馬特洪峰（維基百科圖庫）")
+        self.assertIn("維基百科圖庫", self.spoken[-1])
+
+    def test_tg_photo_projection_auth_wake_and_state(self):
+        """Telegram 傳照片投影：驗證權限、喚醒休眠背光、下載最高畫質照片並設定 IMAGE_VIEW 維持 30 秒"""
+        import io
+        from PIL import Image as RealPILImage
+
+        m = self.mod
+
+        class _FakeBacklight:
+            def __init__(self, initial=False):
+                self.value = initial
+
+        jpg_buf = io.BytesIO()
+        RealPILImage.new("RGB", (400, 300), (50, 180, 90)).save(jpg_buf, format="JPEG")
+        raw_jpg = jpg_buf.getvalue()
+
+        fake_disp = mock.MagicMock()
+        fake_disp.width = 240
+        fake_disp.height = 320
+        fake_bl = _FakeBacklight(initial=False)
+
+        # 1. 未授權 Chat ID 應被攔截，不下載檔案也不改動畫面
+        with mock.patch.object(m._tg_session, "get") as mock_get, \
+             mock.patch.object(m, "send_tg_message") as mock_send:
+            ok_unauth = m.handle_tg_photo_message({
+                "chat": {"id": 123456},
+                "photo": [{"file_id": "small"}, {"file_id": "large"}],
+            })
+        self.assertFalse(ok_unauth)
+        mock_get.assert_not_called()
+        mock_send.assert_not_called()
+        self.assertIsNone(m.station_state["image_frame"])
+
+        # 2. 授權 Chat ID 且螢幕處於休眠（背光關閉）：喚醒背光、更新最後活動時間、投影 30 秒並回覆指定訊息
+        m.station_state["screen_on"] = False
+        old_seen = time.time() - 600.0
+        m.station_state["last_seen_ts"] = old_seen
+
+        meta_resp = mock.MagicMock()
+        meta_resp.json.return_value = {"ok": True, "result": {"file_path": "photos/file_42.jpg"}}
+        file_resp = mock.MagicMock(content=raw_jpg)
+
+        def _fake_tg_get(url, params=None, timeout=None):
+            if url.endswith("/getFile"):
+                self.assertEqual(params, {"file_id": "photo_hd_id"})
+                return meta_resp
+            self.assertTrue(url.endswith("/photos/file_42.jpg"))
+            return file_resp
+
+        with mock.patch.object(m, "disp", fake_disp), \
+             mock.patch.object(m, "backlight", fake_bl), \
+             mock.patch.object(m._tg_session, "get", side_effect=_fake_tg_get), \
+             mock.patch.object(m, "send_tg_message") as mock_send:
+            t_before = time.time()
+            ok = m.handle_tg_photo_message({
+                "chat": {"id": 999999},
+                "photo": [{"file_id": "photo_thumb_id"}, {"file_id": "photo_hd_id"}],
+                "caption": "夕陽風景",
+            })
+            t_after = time.time()
+
+        self.assertTrue(ok)
+        self.assertTrue(m.station_state["screen_on"])
+        self.assertTrue(fake_bl.value)
+        self.assertGreaterEqual(m.station_state["last_seen_ts"], t_before)
+        self.assertEqual(m.station_state["mode"], "IMAGE_VIEW")
+        self.assertIsNotNone(m.station_state["image_frame"])
+        self.assertEqual(m.station_state["image_frame"].size, (240, 320))
+        self.assertEqual(m.station_state["image_caption"], "夕陽風景")
+        self.assertGreaterEqual(m.station_state["image_until"], t_before + 29.8)
+        self.assertLessEqual(m.station_state["image_until"], t_after + 30.2)
+        mock_send.assert_called_once_with(
+            "999999",
+            "🖼️ 已將照片投影至樹莓派 TFT-LCD 螢幕（顯示 30 秒）！",
+            None,
+        )
+
+        # 3. 無 caption 時應預設為 'Telegram 照片'
+        with mock.patch.object(m, "disp", fake_disp), \
+             mock.patch.object(m, "backlight", fake_bl), \
+             mock.patch.object(m._tg_session, "get", side_effect=_fake_tg_get), \
+             mock.patch.object(m, "send_tg_message"):
+            ok_no_cap = m.handle_tg_photo_message({
+                "chat": {"id": 999999},
+                "photo": [{"file_id": "photo_hd_id"}],
+            })
+        self.assertTrue(ok_no_cap)
+        self.assertEqual(m.station_state["image_caption"], "Telegram 照片")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

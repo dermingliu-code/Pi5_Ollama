@@ -1419,6 +1419,90 @@ def handle_tg_callback_query(cb: dict) -> bool:
     return False
 
 
+def handle_tg_photo_message(msg: dict, chat_id=None) -> bool:
+    """處理 Telegram 使用者傳送的照片：驗證權限、下載並透過 image_viewer.render_image_bytes 投影至 ST7789"""
+    cid = str(chat_id if chat_id is not None else (msg or {}).get("chat", {}).get("id", ""))
+    if not cid:
+        return False
+    if not TG_ALLOWED_CHAT_ID:
+        Log.warn(f"📱 收到陌生照片訊息，請綁定 Chat ID: {cid}")
+        send_tg_message(cid, f"⚠️ 系統已鎖定。請設定 TELEGRAM_ALLOWED_CHAT_ID={cid} 以解鎖。", "main")
+        return False
+    if cid != TG_ALLOWED_CHAT_ID:
+        Log.warn(f"📱 攔截未授權 Telegram 照片存取 (ChatID: {cid})")
+        return False
+
+    photo_list = (msg or {}).get("photo")
+    if not photo_list or not isinstance(photo_list, list):
+        return False
+
+    if not (HAS_IMAGE_VIEWER and image_viewer is not None):
+        send_tg_message(cid, "⚠️ 圖片顯示模組尚未就緒，無法投影照片。", None)
+        return False
+
+    token = _get_tg_token()
+    if not token:
+        send_tg_message(cid, "⚠️ 尚未設定 Telegram Bot Token，無法下載照片。", None)
+        return False
+
+    best_photo = photo_list[-1]
+    file_id = best_photo.get("file_id", "") if isinstance(best_photo, dict) else ""
+    if not file_id:
+        send_tg_message(cid, "⚠️ 無法取得照片檔案編號，請重新傳送。", None)
+        return False
+
+    try:
+        r_meta = _tg_session.get(
+            f"https://api.telegram.org/bot{token}/getFile",
+            params={"file_id": file_id},
+            timeout=10,
+        )
+        r_meta.raise_for_status()
+        meta_json = r_meta.json()
+        file_path = (meta_json.get("result") or {}).get("file_path", "")
+        if not meta_json.get("ok") or not file_path:
+            send_tg_message(cid, "⚠️ 取得 Telegram 照片路徑失敗，請稍後再試。", None)
+            return False
+
+        r_file = _tg_session.get(
+            f"https://api.telegram.org/file/bot{token}/{file_path}",
+            timeout=15,
+        )
+        r_file.raise_for_status()
+        raw_bytes = r_file.content
+
+        width = disp.width if isinstance(getattr(disp, "width", None), int) else 240
+        height = disp.height if isinstance(getattr(disp, "height", None), int) else 320
+        img = image_viewer.render_image_bytes(raw_bytes, width, height)
+        if img is None:
+            send_tg_message(cid, "⚠️ 照片解碼或轉換失敗，請確認檔案格式後重試。", None)
+            return False
+
+        now_ts = time.time()
+        station_state["last_seen_ts"] = now_ts
+        if not station_state.get("screen_on", False) or not getattr(backlight, "value", True):
+            set_screen_power(True)
+            backlight.value = True
+
+        caption = ((msg or {}).get("caption") or "").strip() or "Telegram 照片"
+        station_state["image_frame"] = img
+        station_state["image_caption"] = caption
+        station_state["image_until"] = now_ts + 30.0
+        station_state["emotion"] = None
+        station_state["emotion_start_ts"] = 0.0
+        station_state["emotion_until"] = 0.0
+        station_state["card_hold_until"] = 0.0
+        station_state["mode"] = "IMAGE_VIEW"
+
+        Log.ok(f"🖼️ [TG 照片投影] caption={caption!r} | 尺寸={width}x{height} | 顯示 30.0s")
+        send_tg_message(cid, "🖼️ 已將照片投影至樹莓派 TFT-LCD 螢幕（顯示 30 秒）！", None)
+        return True
+    except Exception as e:
+        Log.exc(f"📱 Telegram 照片下載或投影失敗: {e}")
+        send_tg_message(cid, f"⚠️ 照片投影失敗：{e}", None)
+        return False
+
+
 def tg_polling_worker():
     offset = 0
     Log.sys("📱 Telegram 動態面板與 AGY 安全橋接已啟動...")
@@ -1435,8 +1519,10 @@ def tg_polling_worker():
                     msg = item.get("message", {})
                     chat_id = str(msg.get("chat", {}).get("id", ""))
                     text = (msg.get("text") or "").strip()
+                    has_photo = bool(msg.get("photo"))
+                    has_doc = bool(msg.get("document"))
 
-                    if not text or not chat_id:
+                    if not chat_id or (not text and not has_photo and not has_doc):
                         continue
                     if not TG_ALLOWED_CHAT_ID:
                         Log.warn(f"📱 收到陌生訊息，請綁定 Chat ID: {chat_id}")
@@ -1444,6 +1530,14 @@ def tg_polling_worker():
                         continue
                     if chat_id != TG_ALLOWED_CHAT_ID:
                         Log.warn(f"📱 攔截未授權 Telegram 存取 (ChatID: {chat_id})")
+                        continue
+
+                    if has_photo:
+                        handle_tg_photo_message(msg, chat_id=chat_id)
+                        continue
+
+                    if has_doc and not text:
+                        _handle_tg_knowledge_update(msg, chat_id)
                         continue
 
                     Log.ai(f"📱 TG 執行: {text}")
@@ -3400,11 +3494,57 @@ def _handle_voice_music_delete_flow(user_text: str) -> bool:
     return False
 
 
+def _extract_clean_image_request(user_text: str) -> tuple[str, str]:
+    """正規化找圖語句並呼叫 image_viewer.extract_image_request，清理殘留口語前綴與語氣詞"""
+    raw = to_tw_zh((user_text or "").strip())
+    if not raw:
+        return "", ""
+
+    trimmed = re.sub(r"[。，！？?!\s]+$", "", raw)
+    trimmed = re.sub(r"(?:嗎|呢|吧|喔|哦|呀|啊)+$", "", trimmed).strip(" 。，！？?!")
+    source_mode, query = image_viewer.extract_image_request(trimmed)
+    if not source_mode or not query:
+        return "", ""
+
+    cleaned = query
+    if any(k in trimmed for k in ("找圖", "搜圖", "看圖")):
+        cleaned = re.sub(r"^圖[\s：:，,]*", "", cleaned)
+
+    for _ in range(3):
+        prev = cleaned
+        cleaned = re.sub(
+            r"^(?:請|我想|我要|幫我|給我|可以|你可以)+",
+            "",
+            cleaned,
+        ).strip(" ：:，,的")
+        cleaned = re.sub(
+            r"^(?:從)?(?:上網|網路|網上|本地|本機)(?:相簿|資料夾|硬碟)?",
+            "",
+            cleaned,
+        ).strip(" ：:，,的")
+        cleaned = re.sub(
+            r"^(?:找一下|找一張|找張|找圖|搜圖|看圖|搜尋|搜索|查一下|查查看|查詢|顯示|看一下|看一張|看張|秀出|找|搜|看)",
+            "",
+            cleaned,
+        ).strip(" ：:，,的")
+        cleaned = re.sub(
+            r"^(?:一張)?(?:圖片|照片|圖像)",
+            "",
+            cleaned,
+        ).strip(" ：:，,的")
+        cleaned = re.sub(r"^一張(?=.+)", "", cleaned).strip(" ：:，,的")
+        if cleaned == prev:
+            break
+
+    cleaned = re.sub(r"(?:的)?(?:圖片|照片|圖像|長什麼樣子|長怎樣)$", "", cleaned).strip(" ：:，,的")
+    return (source_mode, cleaned) if len(cleaned) >= 1 else ("", "")
+
+
 def try_handle_image_request(user_text: str, tg_chat_id=None) -> bool:
-    """解析語音或文字找圖需求；命中時呼叫 image_viewer 取得圖片並切換 ST7789 至 IMAGE_VIEW"""
+    """解析語音或文字找圖需求；命中時呼叫新版 image_viewer.get_image_for_display() 並切換 ST7789 至 IMAGE_VIEW"""
     if not (HAS_IMAGE_VIEWER and image_viewer is not None):
         return False
-    source_mode, query = image_viewer.extract_image_request(user_text)
+    source_mode, query = _extract_clean_image_request(user_text)
     if not source_mode or not query:
         return False
 
@@ -3416,7 +3556,9 @@ def try_handle_image_request(user_text: str, tg_chat_id=None) -> bool:
     if img is not None:
         now_ts = time.time()
         station_state["last_seen_ts"] = now_ts
-        set_screen_power(True)
+        if not station_state.get("screen_on", False) or not getattr(backlight, "value", True):
+            set_screen_power(True)
+            backlight.value = True
         station_state["image_frame"] = img
         station_state["image_until"] = now_ts + 18.0
         station_state["image_caption"] = f"{query}（{src_label}）" if src_label else query

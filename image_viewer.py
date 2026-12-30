@@ -2,7 +2,8 @@
 ===========================================================================
  檔案名稱: image_viewer.py
  Author: Dr. Liu
- 用途: 本地資料夾與 SearXNG 網路圖片搜尋，並等比例渲染至 ST7789 TFT-LCD
+ 用途: 本地資料夾、SearXNG 與 Wikipedia 備援圖片搜尋，以及 Telegram 照片
+       等比例渲染至 ST7789 TFT-LCD
  獨立測試:
    uv run python image_viewer.py "玉山"
 ===========================================================================
@@ -18,7 +19,7 @@ from PIL import Image, ImageDraw, ImageOps
 SEARXNG_URL = os.getenv("SEARXNG_URL", "http://127.0.0.1:8080").rstrip("/")
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
 BG_COLOR = (10, 14, 23)
-MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024  # 單張圖片上限 5MB
+MAX_DOWNLOAD_BYTES = 6 * 1024 * 1024  # 單張圖片上限 6MB
 
 _HTTP_HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
@@ -47,9 +48,8 @@ def extract_image_request(user_text: str) -> tuple[str, str]:
     else:
         mode = "auto"
 
-    # 剝除常見動作前綴與圖片後綴，留下純關鍵字
     q = re.sub(
-        r"(請|幫我|給我|可以)?(上網|網路|本地|本機)?(找一下|找一張|找|搜尋|搜|顯示|看一下|看一張|看|秀出)",
+        r"^(請|我想|我要|幫我|給我|可以|你可以)?(上網|網路|本地|本機)?(找一下|找一張|找|搜尋|搜|顯示|看一下|看一張|看|秀出)",
         "",
         t,
     )
@@ -73,8 +73,12 @@ def find_local_image(query: str, extra_dirs=None) -> Path | None:
 
 
 def _download_image_bytes(url: str, timeout: float = 5.0) -> Image.Image | None:
-    """安全下載網路圖片並轉為 PIL RGB Image（含大小與逾時保護）"""
-    if not url or not url.startswith(("http://", "https://")):
+    """安全下載網路圖片並轉為 PIL RGB Image（自動補全 https: 並含大小/逾時保護）"""
+    if not url:
+        return None
+    if url.startswith("//"):
+        url = "https:" + url
+    if not url.startswith(("http://", "https://")):
         return None
     try:
         with requests.get(url, headers=_HTTP_HEADERS, timeout=timeout, stream=True) as resp:
@@ -94,8 +98,39 @@ def _download_image_bytes(url: str, timeout: float = 5.0) -> Image.Image | None:
         return None
 
 
-def fetch_web_image(query: str, timeout: float = 5.0) -> Image.Image | None:
-    """透過本機 SearXNG 圖片搜尋取得第一張可成功下載的圖片"""
+def fetch_wikipedia_image(query: str, timeout: float = 5.0) -> Image.Image | None:
+    """備援圖源：透過中文/英文 Wikipedia API 取得詞條主圖（穩定免金鑰）"""
+    for lang in ("zh", "en"):
+        try:
+            resp = requests.get(
+                f"https://{lang}.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "generator": "search",
+                    "gsrsearch": query,
+                    "gsrlimit": 3,
+                    "prop": "pageimages",
+                    "pithumbsize": 480,
+                    "format": "json",
+                },
+                headers=_HTTP_HEADERS,
+                timeout=timeout,
+            )
+            resp.raise_for_status()
+            pages = resp.json().get("query", {}).get("pages", {})
+            for page in pages.values():
+                thumb = page.get("thumbnail", {}).get("source", "")
+                img = _download_image_bytes(thumb, timeout=timeout)
+                if img is not None:
+                    return img
+        except Exception:
+            continue
+    return None
+
+
+def fetch_web_image(query: str, timeout: float = 5.0) -> tuple[Image.Image | None, str]:
+    """雙層網路找圖：優先 SearXNG 圖片搜尋，失敗自動降級至 Wikipedia 圖片 API"""
+    # 1. 嘗試本機 SearXNG 圖片搜尋
     try:
         resp = requests.get(
             f"{SEARXNG_URL}/search",
@@ -104,15 +139,21 @@ def fetch_web_image(query: str, timeout: float = 5.0) -> Image.Image | None:
         )
         resp.raise_for_status()
         results = resp.json().get("results", [])
+        for item in results[:8]:
+            # 優先抓 thumbnail_src（體積小、較少防盜鏈），再抓 img_src
+            for key in ("thumbnail_src", "img_src"):
+                img = _download_image_bytes(item.get(key, ""), timeout=timeout)
+                if img is not None:
+                    return img, "網路搜尋"
     except Exception:
-        return None
+        pass
 
-    for item in results[:6]:
-        for key in ("img_src", "thumbnail_src"):
-            img = _download_image_bytes(item.get(key, ""), timeout=timeout)
-            if img is not None:
-                return img
-    return None
+    # 2. 自動備援：Wikipedia 圖片 API
+    wiki_img = fetch_wikipedia_image(query, timeout=timeout)
+    if wiki_img is not None:
+        return wiki_img, "維基百科圖庫"
+
+    return None, ""
 
 
 def render_image_frame(pil_img: Image.Image, width: int = 240, height: int = 320) -> Image.Image:
@@ -125,6 +166,15 @@ def render_image_frame(pil_img: Image.Image, width: int = 240, height: int = 320
     draw = ImageDraw.Draw(canvas)
     draw.rounded_rectangle([2, 2, width - 3, height - 3], radius=10, outline=(0, 180, 216), width=2)
     return canvas
+
+
+def render_image_bytes(raw_bytes: bytes, width: int = 240, height: int = 320) -> Image.Image | None:
+    """供 Telegram 傳送照片使用：直接將圖片二進位資料渲染為 ST7789 畫面"""
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as raw:
+            return render_image_frame(raw, width, height)
+    except Exception:
+        return None
 
 
 def get_image_for_display(
@@ -143,9 +193,9 @@ def get_image_for_display(
             return None, ""
 
     if source_mode in ("web", "auto"):
-        web_img = fetch_web_image(query)
+        web_img, web_src = fetch_web_image(query)
         if web_img is not None:
-            return render_image_frame(web_img, width, height), "網路"
+            return render_image_frame(web_img, width, height), web_src
 
     return None, ""
 
@@ -154,11 +204,11 @@ if __name__ == "__main__":
     import sys
     os.makedirs("images", exist_ok=True)
     os.makedirs("logs/image_preview", exist_ok=True)
-    q = sys.argv[1] if len(sys.argv) > 1 else "柴犬"
+    q = sys.argv[1] if len(sys.argv) > 1 else "玉山"
     img, src = get_image_for_display(q, source_mode="auto", width=240, height=320)
     if img:
         out = "logs/image_preview/test_result.png"
         img.save(out)
-        print(f"✅ 成功！來源: {src}，已輸出預覽圖至 {out}")
+        print(f"✅ 找圖成功！關鍵字: {q!r} | 來源: {src} | 預覽圖: {out}")
     else:
-        print(f"❌ 找不到「{q}」的圖片（請確認 SearXNG 服務是否運行中）")
+        print(f"❌ 找不到「{q}」的圖片，請檢查網路連線。")
