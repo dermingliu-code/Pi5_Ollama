@@ -522,7 +522,9 @@ station_state = {
     "recognizing_wake": False, "force_record_frames": 0,
 
     "latest_frame_rgb": None,
-    "latest_frame_ts": 0.0
+    "latest_frame_ts": 0.0,
+    "pending_delete_music_path": "",
+    "pending_delete_music_until": 0.0,
 }
 
 music_delete_lock = threading.Lock()
@@ -1261,6 +1263,11 @@ def delete_current_song_cmd(song_path=None):
         music_state["idx"] = 0
         music_state["current_song"] = None
         return "OK", f"🗑️ 已永久刪除歌曲：{filename}\nℹ️ 音樂資料夾目前已無其他歌曲。"
+
+
+def _delete_current_music_file(song_path=None):
+    """安全刪檔與自動切歌入口（委派至既有 delete_current_song_cmd）。"""
+    return delete_current_song_cmd(song_path=song_path)
 
 
 def handle_tg_callback_query(cb: dict) -> bool:
@@ -3312,10 +3319,84 @@ def _transcribe_offline_whisper(audio_float_48k: np.ndarray) -> str:
     return to_tw_zh("".join(seg.text for seg in segments))
 
 
+VOICE_DELETE_CONFIRM_SEC = 12.0
+_VOICE_DELETE_TRIGGER_KEYWORDS = ("刪掉這首歌", "刪除這首歌", "刪掉這首", "不喜歡這首歌")
+_VOICE_DELETE_CANCEL_KEYWORDS = ("取消", "不要", "算了", "留著")
+_VOICE_DELETE_CONFIRM_KEYWORDS = ("確認刪除", "確定刪除", "確認", "確定", "是的")
+
+
+def _clear_pending_voice_music_delete():
+    station_state["pending_delete_music_path"] = ""
+    station_state["pending_delete_music_until"] = 0.0
+
+
+def _handle_voice_music_delete_flow(user_text: str) -> bool:
+    """語音「刪掉這首歌」12 秒二次確認流程；攔截並處理時回傳 True。"""
+    c = (user_text or "").strip()
+    now_t = time.time()
+
+    pending_path = station_state.get("pending_delete_music_path") or ""
+    pending_until = float(station_state.get("pending_delete_music_until") or 0.0)
+
+    # 超過 12 秒自動清除待確認狀態，不影響正常對話
+    if pending_path and (pending_until <= 0.0 or now_t > pending_until):
+        _clear_pending_voice_music_delete()
+        pending_path = ""
+        pending_until = 0.0
+
+    if not c:
+        return False
+
+    # 1. 確認視窗內優先檢查取消（安全優先）與確認指令
+    if pending_path:
+        if any(k in c for k in _VOICE_DELETE_CANCEL_KEYWORDS):
+            _clear_pending_voice_music_delete()
+            Log.ok("🗑️ 語音二次確認：已取消刪除歌曲。")
+            speak_async("已取消刪除歌曲。")
+            return True
+
+        if any(k in c for k in _VOICE_DELETE_CONFIRM_KEYWORDS):
+            target_path = pending_path
+            _clear_pending_voice_music_delete()
+            status, result_msg = _delete_current_music_file(target_path)
+            voice_msg = re.sub(
+                r"[\U0001F300-\U0001FAFF\u2139\u23ED\u26A0\u26D4\uFE0F]+",
+                "",
+                result_msg or "",
+            )
+            voice_msg = re.sub(r"\s*\n+\s*", " ", voice_msg).strip()
+            if not voice_msg:
+                voice_msg = "已完成刪除歌曲。" if status == "OK" else "刪除歌曲未完成。"
+            speak_async(voice_msg)
+            return True
+
+    # 2. 偵測刪歌觸發詞：檢查播放狀態並開啟 12 秒確認視窗（此時絕不刪檔）
+    if any(k in c for k in _VOICE_DELETE_TRIGGER_KEYWORDS):
+        cur = music_state.get("current_song")
+        if not cur or not is_music_playing():
+            _clear_pending_voice_music_delete()
+            speak_async("目前沒有播放中的音樂，無法刪除。")
+            return True
+
+        title = os.path.splitext(os.path.basename(cur))[0].replace("_FAV", "").replace("_fav", "")
+        station_state["pending_delete_music_path"] = cur
+        station_state["pending_delete_music_until"] = now_t + VOICE_DELETE_CONFIRM_SEC
+        Log.warn(f"🗑️ 語音請求刪歌，等待 {int(VOICE_DELETE_CONFIRM_SEC)} 秒二次確認: {os.path.basename(cur)}")
+        speak_async(f"確定要永久刪除『{title}』嗎？請說確認刪除或取消。")
+        return True
+
+    return False
+
+
 def try_execute_voice_control(cmd: str) -> bool:
     """嘗試執行全套本地控制與高頻聯網直達指令；命中回傳 True"""
     c = (cmd or "").strip()
     c_low = c.lower()
+
+    # 0. 語音刪歌 12 秒二次確認流程（掛載於最前端，確保確認視窗內優先攔截）
+    if _handle_voice_music_delete_flow(c):
+        return True
+
     if not c:
         return False
 
@@ -3744,6 +3825,9 @@ def verify_voice_async(audio_float_48k, is_manual_test=False):
                     Log.ai(f"🎙️ 聽寫: 【{clean_txt}】")
                     handle_voice_command(clean_txt)
                     dispatched = station_state.get("ai_busy", False)
+                elif station_state.get("pending_delete_music_path"):
+                    if _handle_voice_music_delete_flow(clean_txt):
+                        Log.ai(f"🎙️ 刪歌二次確認: 【{clean_txt}】")
         except Exception as e:
             Log.exc(f"verify_voice_async 異常: {e}", throttle_key="verify_voice", min_interval=10.0)
         finally:

@@ -156,6 +156,8 @@ class TestOllamaAIV28(unittest.TestCase):
         m.station_state["latest_frame_rgb"] = None
         m.station_state["latest_frame_ts"] = 0.0
         m.station_state["last_best_box"] = None
+        m.station_state["pending_delete_music_path"] = ""
+        m.station_state["pending_delete_music_until"] = 0.0
 
         m.music_state["thread"] = None
         m.music_state["proc"] = None
@@ -1301,6 +1303,155 @@ class TestOllamaAIV28(unittest.TestCase):
             self.assertTrue(non_mp3_inside.exists())
             self.assertTrue(fake_dir_mp3.is_dir())
             self.assertTrue(os.path.islink(symlink_escape))
+
+    # -------------------- 24. [語音刪歌] 12 秒二次確認防誤刪機制 --------------------
+    def test_voice_music_delete_ask_and_cancel_keeps_file(self):
+        """語音刪歌：未播保護、觸發詢問絕不刪檔並設定 12 秒期限；說取消／不要／算了／留著保留檔案"""
+        m = self.mod
+        self.assertIn("pending_delete_music_path", m.station_state)
+        self.assertIn("pending_delete_music_until", m.station_state)
+
+        # 1. 未播放歌曲時說「刪掉這首歌」-> 提示無法刪除，不進入待確認狀態
+        self.assertTrue(m.try_execute_voice_control("刪掉這首歌"))
+        self.assertIn("沒有播放中", self.spoken[-1])
+        self.assertEqual(m.station_state["pending_delete_music_path"], "")
+        self.assertEqual(m.station_state["pending_delete_music_until"], 0.0)
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            mp3_dir = Path(tmp_root) / "mp3"
+            mp3_dir.mkdir(parents=True, exist_ok=True)
+            song_a = mp3_dir / "RainyNight_FAV.mp3"
+            song_a.write_bytes(b"fake-mp3-content")
+
+            fake_thread = mock.MagicMock()
+            fake_thread.is_alive.return_value = True
+            fake_proc = mock.MagicMock()
+
+            m.music_state["thread"] = fake_thread
+            m.music_state["proc"] = fake_proc
+            m.music_state["stop_event"].clear()
+            m.music_state["current_song"] = str(song_a)
+            m.music_state["playlist"] = [str(song_a)]
+            m.music_state["idx"] = 1
+
+            with mock.patch.object(m, "BASE_DIR", tmp_root):
+                # 2. 四種觸發詞均只詢問並設 12 秒期限，絕不刪檔；各種取消詞皆保留檔案並清除狀態
+                pairs = [
+                    ("刪掉這首歌", "取消"),
+                    ("刪除這首歌", "不要"),
+                    ("刪掉這首", "算了"),
+                    ("不喜歡這首歌", "留著"),
+                    ("刪掉這首歌", "不要確認刪除"),
+                ]
+                for trigger_cmd, cancel_cmd in pairs:
+                    with self.subTest(trigger=trigger_cmd, cancel=cancel_cmd):
+                        t_before = time.time()
+                        self.assertTrue(m.try_execute_voice_control(trigger_cmd))
+                        t_after = time.time()
+
+                        self.assertTrue(song_a.exists())
+                        self.assertEqual(m.station_state["pending_delete_music_path"], str(song_a))
+                        self.assertGreaterEqual(m.station_state["pending_delete_music_until"], t_before + 11.9)
+                        self.assertLessEqual(m.station_state["pending_delete_music_until"], t_after + 12.1)
+                        self.assertEqual(
+                            self.spoken[-1],
+                            "確定要永久刪除『RainyNight』嗎？請說確認刪除或取消。",
+                        )
+
+                        # 12 秒內說取消 -> 清除待確認狀態、播報已取消、實體檔保留
+                        self.assertTrue(m.try_execute_voice_control(cancel_cmd))
+                        self.assertEqual(m.station_state["pending_delete_music_path"], "")
+                        self.assertEqual(m.station_state["pending_delete_music_until"], 0.0)
+                        self.assertIn("已取消", self.spoken[-1])
+                        self.assertTrue(song_a.exists())
+
+    def test_voice_music_delete_confirm_deletes_and_autoplays_next(self):
+        """語音刪歌：12 秒內說確認刪除／確定刪除／確認／確定／是的，清除狀態、刪除 mp3 檔並自動切歌"""
+        m = self.mod
+        confirm_phrases = ("確認刪除", "確定刪除", "確認", "確定", "是的")
+
+        for idx, phrase in enumerate(confirm_phrases):
+            with self.subTest(confirm_phrase=phrase), tempfile.TemporaryDirectory() as tmp_root:
+                mp3_dir = Path(tmp_root) / "mp3"
+                mp3_dir.mkdir(parents=True, exist_ok=True)
+                song_1 = mp3_dir / f"target_{idx}.mp3"
+                song_2 = mp3_dir / f"keep_{idx}.mp3"
+                song_1.write_bytes(b"target-audio")
+                song_2.write_bytes(b"keep-audio")
+
+                fake_thread = mock.MagicMock()
+                fake_thread.is_alive.return_value = True
+                fake_proc = mock.MagicMock()
+
+                m.music_state["thread"] = fake_thread
+                m.music_state["proc"] = fake_proc
+                m.music_state["stop_event"].clear()
+                m.music_state["current_song"] = str(song_1)
+                m.music_state["playlist"] = [str(song_1), str(song_2)]
+                m.music_state["idx"] = 1
+
+                with mock.patch.object(m, "BASE_DIR", tmp_root), \
+                     mock.patch.object(m, "play_music_cmd", return_value=(True, "為您隨機播放音樂。")) as mock_play:
+                    # 觸發詢問（此時絕不刪檔）
+                    self.assertTrue(m.try_execute_voice_control("刪掉這首歌"))
+                    self.assertTrue(song_1.exists())
+                    self.assertEqual(m.station_state["pending_delete_music_path"], str(song_1))
+
+                    # 12 秒內說確認詞 -> 真正刪檔並自動播下一首
+                    self.assertTrue(m.try_execute_voice_control(phrase))
+                    self.assertEqual(m.station_state["pending_delete_music_path"], "")
+                    self.assertEqual(m.station_state["pending_delete_music_until"], 0.0)
+                    self.assertFalse(song_1.exists())
+                    self.assertTrue(song_2.exists())
+                    mock_play.assert_called_once()
+                    self.assertIn("已永久刪除歌曲", self.spoken[-1])
+                    self.assertIn("自動播放下一首", self.spoken[-1])
+
+    def test_voice_music_delete_timeout_clears_state_without_deleting(self):
+        """語音刪歌：超過 12 秒後自動清除待確認狀態，說確認刪除不誤刪，且不影響正常指令與對話"""
+        m = self.mod
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            mp3_dir = Path(tmp_root) / "mp3"
+            mp3_dir.mkdir(parents=True, exist_ok=True)
+            song_a = mp3_dir / "TimeoutSong.mp3"
+            song_a.write_bytes(b"keep-after-timeout")
+
+            fake_thread = mock.MagicMock()
+            fake_thread.is_alive.return_value = True
+            m.music_state["thread"] = fake_thread
+            m.music_state["proc"] = mock.MagicMock()
+            m.music_state["stop_event"].clear()
+            m.music_state["current_song"] = str(song_a)
+            m.music_state["playlist"] = [str(song_a)]
+            m.music_state["idx"] = 1
+
+            with mock.patch.object(m, "BASE_DIR", tmp_root):
+                # 1. 觸發詢問
+                self.assertTrue(m.try_execute_voice_control("刪掉這首歌"))
+                self.assertTrue(song_a.exists())
+                self.assertEqual(m.station_state["pending_delete_music_path"], str(song_a))
+
+                # 2. 模擬超過 12 秒
+                m.station_state["pending_delete_music_until"] = time.time() - 0.5
+
+                # 3. 超過 12 秒後說「確認刪除」-> 不攔截、不刪檔、自動清除待確認狀態
+                self.assertFalse(m.try_execute_voice_control("確認刪除"))
+                self.assertTrue(song_a.exists())
+                self.assertEqual(m.station_state["pending_delete_music_path"], "")
+                self.assertEqual(m.station_state["pending_delete_music_until"], 0.0)
+
+                # 4. 正常語音指令不受影響
+                self.assertTrue(m.try_execute_voice_control("系統狀態"))
+                self.assertIn("內湖目前", self.spoken[-1])
+
+                # 5. 再次觸發詢問並超時，直接進入正常語音指令時也應自動清除待確認狀態
+                self.assertTrue(m.try_execute_voice_control("不喜歡這首歌"))
+                m.station_state["pending_delete_music_until"] = time.time() - 1.0
+                self.assertTrue(m.try_execute_voice_control("現在幾點"))
+                self.assertEqual(m.station_state["pending_delete_music_path"], "")
+                self.assertEqual(m.station_state["pending_delete_music_until"], 0.0)
+                self.assertTrue(song_a.exists())
 
 
 if __name__ == "__main__":
